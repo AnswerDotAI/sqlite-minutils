@@ -59,8 +59,7 @@ def maximize_csv_field_size_limit():
 
 def find_spatialite() -> Optional[str]:
     """
-    The ``find_spatialite()`` function searches for the `SpatiaLite <https://www.gaia-gis.it/fossil/libspatialite/index>`__
-    SQLite extension in some common places. It returns a string path to the location, or ``None`` if SpatiaLite was not found.
+    The ``find_spatialite()`` function searches for the `SpatiaLite <https://www.gaia-gis.it/fossil/libspatialite/index>`__ SQLite extension in some common places. It returns a string path to the location, or ``None`` if SpatiaLite was not found.
 
     You can use it in code like this:
 
@@ -233,11 +232,9 @@ def rows_from_file(
         print(list(rows), format)
         # Outputs [{'id': '1', 'name': 'Cleo'}] Format.CSV
 
-    This defaults to attempting to automatically detect the format of the data, or you can pass in an
-    explicit format using the format= option.
+    This defaults to attempting to automatically detect the format of the data, or you can pass in an explicit format using the format= option.
 
-    Returns a tuple of ``(rows_generator, format_used)`` where ``rows_generator`` can be iterated over
-    to return dictionaries, while ``format_used`` is a value from the ``fastlite.utils.Format`` enum:
+    Returns a tuple of ``(rows_generator, format_used)`` where ``rows_generator`` can be iterated over to return dictionaries, while ``format_used`` is a value from the ``fastlite.utils.Format`` enum:
 
     .. code-block:: python
 
@@ -247,8 +244,7 @@ def rows_from_file(
             JSON = 3
             NL = 4
 
-    If a CSV or TSV file includes rows with more fields than are declared in the header a
-    ``fastlite.utils.RowError`` exception will be raised when you loop over the generator.
+    If a CSV or TSV file includes rows with more fields than are declared in the header a ``fastlite.utils.RowError`` exception will be raised when you loop over the generator.
 
     You can instead ignore the extra data by passing ``ignore_extras=True``.
 
@@ -314,8 +310,7 @@ def rows_from_file(
 
 class TypeTracker:
     """
-    Wrap an iterator of dictionaries and keep track of which SQLite column
-    types are the most likely fit for each of their keys.
+    Wrap an iterator of dictionaries and keep track of which SQLite column types are the most likely fit for each of their keys.
 
     Example usage:
 
@@ -338,8 +333,7 @@ class TypeTracker:
 
     def wrap(self, iterator: Iterable[dict]) -> Iterable[dict]:
         """
-        Use this to loop through an existing iterator, tracking the column types
-        as part of the iteration.
+        Use this to loop through an existing iterator, tracking the column types as part of the iteration.
 
         :param iterator: The iterator to wrap
         """
@@ -352,8 +346,7 @@ class TypeTracker:
     @property
     def types(self) -> Dict[str, str]:
         """
-        A dictionary mapping column names to their detected types. This can be passed
-        to the ``db[table_name].transform(types=tracker.types)`` method.
+        A dictionary mapping column names to their detected types. This can be passed to the ``db[table_name].transform(types=tracker.types)`` method.
         """
         return {key: tracker.guessed_type for key, tracker in self.trackers.items()}
 
@@ -432,8 +425,7 @@ def chunks(sequence: Iterable, size: int) -> Iterable[Iterable]:
 
 def hash_record(record: Dict, keys: Optional[Iterable[str]] = None):
     """
-    ``record`` should be a Python dictionary. Returns a sha1 hash of the
-    keys and values in that record.
+    ``record`` should be a Python dictionary. Returns a sha1 hash of the keys and values in that record.
 
     If ``keys=`` is provided, uses just those keys to generate the hash.
 
