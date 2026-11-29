@@ -1,3 +1,10 @@
+"""Minimal `sqlite3` database, table, and view API forked from `sqlite-utils` without CLI dependencies.
+
+Provides `Database`, `Table`, `View`, and `Queryable` over Python's `sqlite3` (or `pysqlite3`/`sqlean` when installed). See the README for usage examples.
+"""
+# - order: 1
+# - title: Database and tables
+
 # This file is from sqlite-utils and copyright and license is the same as that project
 __all__ = ['Database', 'Queryable', 'Table', 'View']
 

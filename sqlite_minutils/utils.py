@@ -1,3 +1,13 @@
+"""Row streaming, column-type inference, hashing, and SpatiaLite helpers for `sqlite_minutils`."""
+# - order: 2
+# - title: Utilities
+__all__ = [
+    'rows_from_file', 'Format', 'RowError', 'RowsFromFileError', 'RowsFromFileBadJSON',
+    'TypeTracker', 'ValueTracker', 'suggest_column_types', 'types_for_column_types',
+    'column_affinity', 'hash_record', 'flatten', 'chunks', 'find_spatialite',
+    'decode_base64_values', 'maximize_csv_field_size_limit',
+]
+
 # This file is from sqlite-utils and copyright and license is the same as that project
 
 import base64
