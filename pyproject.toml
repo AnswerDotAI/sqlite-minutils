@@ -18,7 +18,7 @@ dependencies = ['fastcore']
 Repository = "https://github.com/AnswerDotAI/sqlite-minutils"
 Documentation = "https://AnswerDotAI.github.io/sqlite-minutils/"
 
-[project.entry-points.nbdev]
+[project.entry-points.fastship]
 sqlite_minutils = "sqlite_minutils._modidx:d"
 
 [tool.setuptools.dynamic]
