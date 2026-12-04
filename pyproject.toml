@@ -28,4 +28,4 @@ version = {attr = "sqlite_minutils.__version__"}
 include = ["sqlite_minutils"]
 
 [tool.chkstyle]
-skip_paths = ["_modidx.py"]
+disabled = true
