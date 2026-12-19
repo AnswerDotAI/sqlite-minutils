@@ -4,7 +4,6 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sqlite-minutils"
-dynamic = ["version"]
 description = "A fork of sqlite-utils with CLI etc removed"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,6 +12,7 @@ authors = [{name = "Jeremy Howard", email = "github@jhoward.fastmail.fm"}]
 keywords = ['python', 'sqlite']
 classifiers = ["Natural Language :: English", "Intended Audience :: Developers", "Development Status :: 3 - Alpha", "Programming Language :: Python :: 3", "Programming Language :: Python :: 3 :: Only"]
 dependencies = ['fastcore']
+version = "4.0.4"
 
 [project.urls]
 Repository = "https://github.com/AnswerDotAI/sqlite-minutils"
@@ -20,9 +20,6 @@ Documentation = "https://AnswerDotAI.github.io/sqlite-minutils/"
 
 [project.entry-points.fastship]
 sqlite_minutils = "sqlite_minutils._modidx:d"
-
-[tool.setuptools.dynamic]
-version = {attr = "sqlite_minutils.__version__"}
 
 [tool.setuptools.packages.find]
 include = ["sqlite_minutils"]
