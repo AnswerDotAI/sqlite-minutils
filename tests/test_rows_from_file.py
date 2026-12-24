@@ -27,23 +27,16 @@ def test_rows_from_file_detect_format(input, expected_format):
         (False, False, None),
     ),
 )
-def test_rows_from_file_extra_fields_strategies(ignore_extras, extras_key, expected):
-    try:
-        rows, format = rows_from_file(
-            BytesIO(b"id,name\r\n1,Cleo,oops"),
-            format=Format.CSV,
-            ignore_extras=ignore_extras,
-            extras_key=extras_key,
-        )
-        list_rows = list(rows)
-    except RowError:
-        if expected is None:
-            # This is fine,
-            return
-        else:
-            # We did not expect an error
-            raise
-    assert list_rows == expected
+@pytest.mark.parametrize("fmt,data", [
+    (Format.CSV, b"id,name\r\n1,Cleo,oops"),
+    (Format.TSV, b"id\tname\r\n1\tCleo\toops"),
+    (None, b'id,name\r\n1,"Cleo",oops'),
+])
+def test_rows_from_file_extra_fields_strategies(fmt, data, ignore_extras, extras_key, expected):
+    rows, _ = rows_from_file(BytesIO(data), format=fmt, ignore_extras=ignore_extras, extras_key=extras_key)
+    if expected is None:
+        with pytest.raises(RowError): list(rows)
+    else: assert list(rows) == expected
 
 
 def test_rows_from_file_error_on_string_io():

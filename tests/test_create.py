@@ -74,7 +74,7 @@ def test_create_table_compound_primary_key(fresh_db):
     assert ["id1", "id2"] == table.pks
 
 
-@pytest.mark.parametrize("pk", ("id", ["id"]))
+@pytest.mark.parametrize("pk", ("id", ["id"], ("id",)))
 def test_create_table_with_single_primary_key(fresh_db, pk):
     fresh_db["foo"].insert({"id": 1}, pk=pk)
     assert (
@@ -653,6 +653,7 @@ def test_insert_all_with_extra_columns_in_later_chunks(fresh_db):
         {"record": "Record 4", "extra": 1},
     ]
     fresh_db["t"].insert_all(chunk, batch_size=2, alter=True)
+    assert [row["record"] for row in fresh_db["t"].result] == [row["record"] for row in chunk]
     assert list(fresh_db["t"].rows) == [
         {"record": "Record 1", "extra": None},
         {"record": "Record 2", "extra": None},
@@ -803,13 +804,10 @@ def test_create_index_desc(fresh_db):
     dogs = fresh_db["dogs"]
     dogs.insert({"name": "Cleo", "twitter": "cleopaws", "age": 3, "is good dog": True})
     assert [] == dogs.indexes
-    dogs.create_index([DescIndex("age"), "name"])
-    sql = fresh_db.execute(
-        "select sql from sqlite_master where name='idx_dogs_age_name'"
-    ).fetchone()[0]
-    assert sql == (
-        "CREATE INDEX [idx_dogs_age_name]\n" "    ON [dogs] ([age] desc, [name])"
-    )
+    dogs.create_index(iter([DescIndex("age"), "name"]))
+    index, = dogs.xindexes
+    assert index.name == "idx_dogs_age_name"
+    assert [(c.name, c.desc) for c in index.columns if c.key] == [("age", 1), ("name", 0)]
 
 
 def test_create_index_find_unique_name(fresh_db):
@@ -1303,6 +1301,13 @@ def test_create_transform(fresh_db, cols, kwargs, expected_schema, should_transf
     new_schema = fresh_db["demo"].schema
     assert new_schema == expected_schema, repr(new_schema)
     assert fresh_db["demo"].count == 1
+
+
+def test_create_transform_add_defaults(fresh_db):
+    tasks = fresh_db["tasks"].insert({"id": 1, "name": None}, pk="id")
+    tasks.create(dict(id=int, name=str, priority=int, status=str), pk="id", transform=True,
+                 defaults=dict(name="New", priority=0, status="open"), not_null=["status"])
+    assert tasks.get(1) == dict(id=1, name=None, priority=0, status="open")
 
 
 def test_rename_table(fresh_db):

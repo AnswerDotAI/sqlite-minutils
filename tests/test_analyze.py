@@ -49,3 +49,10 @@ def test_analyze_index_by_name(db):
     assert list(db["sqlite_stat1"].rows) == [
         {"tbl": "two_indexes", "idx": "idx_two_indexes_species", "stat": "1 1"},
     ]
+
+
+def test_analyze_nullable_column(fresh_db):
+    table = fresh_db["pets"].insert_all([{"name": None}, {"name": "Cleo"}, {"name": "Cleo"}])
+    stats = table.analyze_column("name")
+    assert stats.num_null == stats.num_distinct == 1
+    assert stats.most_common == [("Cleo", 2), (None, 1)]

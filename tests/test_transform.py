@@ -238,7 +238,7 @@ def test_transform_not_null(fresh_db):
 def test_transform_remove_a_not_null(fresh_db):
     dogs = fresh_db["dogs"]
     dogs.insert({"id": 1, "name": "Cleo", "age": "5"}, not_null={"age"}, pk="id")
-    dogs.transform(not_null={"name": True, "age": False})
+    dogs.transform(not_null={"name": True, "age": False, "id": False})
     assert (
         dogs.schema
         == 'CREATE TABLE "dogs" (\n   [id] INTEGER PRIMARY KEY,\n   [name] TEXT NOT NULL,\n   [age] TEXT\n)'

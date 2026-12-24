@@ -70,7 +70,7 @@ def test_update_alter(fresh_db):
     table = fresh_db["table"]
     rowid = table.insert({"foo": "bar", 'id': 1}).last_pk
     table.update(rowid, {"new_col": 1.2}, alter=True)
-    assert [{"foo": "bar", "new_col": 1.2, 'id': 1}] == list(table.rows)
+    assert [{"foo": "bar", "new_col": 1.2, 'id': 1}] == list(table.rows) == table.result
     # Let's try adding three cols at once
     table.update(
         rowid,
