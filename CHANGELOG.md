@@ -1,5 +1,13 @@
 # Release notes
 
+<!-- do not remove -->
+
+## 4.0.4
+
+### Bug Fixes
+
+- Preserve schema defaults and return the correct rows after upserts ([#49](https://github.com/AnswerDotAI/sqlite-minutils/pull/49)), thanks to [@jph00](https://github.com/jph00)
+
 
 ## 4.0.3
 
@@ -52,5 +60,3 @@
 - Add `select` param ([#4](https://github.com/AnswerDotAI/sqlite-minutils/issues/4))
 - Adding __contains__ to table ([#3](https://github.com/AnswerDotAI/sqlite-minutils/pull/3)), thanks to [@johnowhitaker](https://github.com/johnowhitaker)
 - Retain indexes when calling transform ([#1](https://github.com/AnswerDotAI/sqlite-minutils/pull/1)), thanks to [@matdmiller](https://github.com/matdmiller)
-
-
