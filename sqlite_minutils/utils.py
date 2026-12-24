@@ -197,125 +197,46 @@ class RowError(Exception):
     pass
 
 
-def _extra_key_strategy(
-    reader: Iterable[dict],
-    ignore_extras: Optional[bool] = False,
-    extras_key: Optional[str] = None,
-) -> Iterable[dict]:
-    # Logic for handling CSV rows with more values than there are headings
+def _extra_key_strategy(reader, ignore_extras, extras_key):
     for row in reader:
-        # DictReader adds a 'None' key with extra row values
-        if None not in row:
-            yield row
-        elif ignore_extras:
-            # ignoring row.pop(none) because of this issue:
-            # https://github.com/simonw/sqlite-utils/issues/440#issuecomment-1155358637
-            row.pop(None)  # type: ignore
-            yield row
-        elif not extras_key:
-            extras = row.pop(None)  # type: ignore
-            raise RowError(
-                "Row {} contained these extra values: {}".format(row, extras)
-            )
-        else:
-            row[extras_key] = row.pop(None)  # type: ignore
-            yield row
+        extras = row.pop(None, None)  # DictReader stores fields beyond the header under None
+        if extras and not ignore_extras:
+            if not extras_key: raise RowError(f"Row {row} contained these extra values: {extras}")
+            row[extras_key] = extras
+        yield row
 
 
 def rows_from_file(
-    fp: BinaryIO,
-    format: Optional[Format] = None,
-    dialect: Optional[Type[csv.Dialect]] = None,
-    encoding: Optional[str] = None,
-    ignore_extras: Optional[bool] = False,
-    extras_key: Optional[str] = None,
+    fp: BinaryIO, # Binary stream, e.g. `io.BytesIO(b"id,name\n1,Cleo")`
+    format: Optional[Format] = None, # Detect CSV, TSV or JSON. Specify `Format.NL` for newline-delimited JSON.
+    dialect: Optional[Type[csv.Dialect]] = None, # Dialect for explicit CSV input
+    encoding: Optional[str] = None, # CSV or TSV text encoding, default UTF-8 with optional BOM
+    ignore_extras: Optional[bool] = False, # Discard fields beyond the header
+    extras_key: Optional[str] = None, # Store extra fields in a list under this key
 ) -> Tuple[Iterable[dict], Format]:
-    """
-    Load a sequence of dictionaries from a file-like object containing one of four different formats.
-
-    .. code-block:: python
-
-        from fastlite.utils import rows_from_file
-        import io
-
-        rows, format = rows_from_file(io.StringIO("id,name\\n1,Cleo")))
-        print(list(rows), format)
-        # Outputs [{'id': '1', 'name': 'Cleo'}] Format.CSV
-
-    This defaults to attempting to automatically detect the format of the data, or you can pass in an explicit format using the format= option.
-
-    Returns a tuple of ``(rows_generator, format_used)`` where ``rows_generator`` can be iterated over to return dictionaries, while ``format_used`` is a value from the ``fastlite.utils.Format`` enum:
-
-    .. code-block:: python
-
-        class Format(enum.Enum):
-            CSV = 1
-            TSV = 2
-            JSON = 3
-            NL = 4
-
-    If a CSV or TSV file includes rows with more fields than are declared in the header a ``fastlite.utils.RowError`` exception will be raised when you loop over the generator.
-
-    You can instead ignore the extra data by passing ``ignore_extras=True``.
-
-    Or pass ``extras_key="rest"`` to put those additional values in a list in a key called ``rest``.
-
-    :param fp: a file-like object containing binary data
-    :param format: the format to use - omit this to detect the format
-    :param dialect: the CSV dialect to use - omit this to detect the dialect
-    :param encoding: the character encoding to use when reading CSV/TSV data
-    :param ignore_extras: ignore any extra fields on rows
-    :param extras_key: put any extra fields in a list with this key
-    """
-    if ignore_extras and extras_key:
-        raise ValueError("Cannot use ignore_extras= and extras_key= together")
-    if format == Format.JSON:
-        decoded = json.load(fp)
-        if isinstance(decoded, dict):
-            decoded = [decoded]
-        if not isinstance(decoded, list):
-            raise RowsFromFileBadJSON("JSON must be a list or a dictionary")
-        return decoded, Format.JSON
-    elif format == Format.NL:
-        return (json.loads(line) for line in fp if line.strip()), Format.NL
-    elif format == Format.CSV:
-        use_encoding: str = encoding or "utf-8-sig"
-        decoded_fp = io.TextIOWrapper(fp, encoding=use_encoding)
-        if dialect is not None:
-            reader = csv.DictReader(decoded_fp, dialect=dialect)
-        else:
-            reader = csv.DictReader(decoded_fp)
-        return _extra_key_strategy(reader, ignore_extras, extras_key), Format.CSV
-    elif format == Format.TSV:
-        rows = rows_from_file(
-            fp, format=Format.CSV, dialect=csv.excel_tab, encoding=encoding
-        )[0]
-        return _extra_key_strategy(rows, ignore_extras, extras_key), Format.TSV
-    elif format is None:
-        # Detect the format, then call this recursively
-        buffered = io.BufferedReader(cast(io.RawIOBase, fp), buffer_size=4096)
-        try:
-            first_bytes = buffered.peek(2048).strip()
+    """Return (rows, format) for a binary file. CSV and TSV rows with extra fields raise `RowError` on iteration unless you specify how to handle them."""
+    if ignore_extras and extras_key: raise ValueError("Cannot use ignore_extras= and extras_key= together")
+    encoding = encoding or "utf-8-sig"
+    if format is None:
+        fp = io.BufferedReader(cast(io.RawIOBase, fp), buffer_size=4096)
+        try: sample = fp.peek(2048).strip()
         except AttributeError:
-            # Likely the user passed a TextIO when this needs a BytesIO
-            raise TypeError(
-                "rows_from_file() requires a file-like object that supports peek(), such as io.BytesIO"
-            )
-        if first_bytes.startswith(b"[") or first_bytes.startswith(b"{"):
-            # TODO: Detect newline-JSON
-            return rows_from_file(buffered, format=Format.JSON)
+            raise TypeError("rows_from_file() requires a file-like object that supports peek(), such as io.BytesIO")
+        if sample.startswith((b"[", b"{")): format = Format.JSON
         else:
-            dialect = csv.Sniffer().sniff(
-                first_bytes.decode(encoding or "utf-8-sig", "ignore")
-            )
-            rows, _ = rows_from_file(
-                buffered, format=Format.CSV, dialect=dialect, encoding=encoding
-            )
-            # Make sure we return the format we detected
+            dialect = csv.Sniffer().sniff(sample.decode(encoding, "ignore"))
             format = Format.TSV if dialect.delimiter == "\t" else Format.CSV
-            return _extra_key_strategy(rows, ignore_extras, extras_key), format
-    else:
-        raise RowsFromFileError("Bad format")
+    elif format == Format.TSV: dialect = csv.excel_tab
+
+    if format == Format.JSON:
+        rows = json.load(fp)
+        if isinstance(rows, dict): rows = [rows]
+        if not isinstance(rows, list): raise RowsFromFileBadJSON("JSON must be a list or a dictionary")
+        return rows, format
+    if format == Format.NL: return (json.loads(line) for line in fp if line.strip()), format
+    if format not in (Format.CSV, Format.TSV): raise RowsFromFileError("Bad format")
+    reader = csv.DictReader(io.TextIOWrapper(fp, encoding=encoding), dialect=dialect or csv.excel)
+    return _extra_key_strategy(reader, ignore_extras, extras_key), format
 
 
 class TypeTracker:
