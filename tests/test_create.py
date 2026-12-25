@@ -100,6 +100,10 @@ def test_create_table_with_defaults(fresh_db):
     assert (
         "CREATE TABLE [players] (\n   [name] TEXT DEFAULT 'bob''''bob',\n   [score] INTEGER DEFAULT 1\n)"
     ) == table.schema
+    table.insert_all([{"name": "A"}, {"name": "B", "score": None}, {"name": "C"}])
+    assert [r["score"] for r in table.result] == [1, None, 1]
+    table.insert_all([{}, {}])
+    assert table.result == [{"name": "bob''bob", "score": 1}] * 2
 
 
 def test_create_table_with_bad_not_null(fresh_db):
@@ -293,10 +297,7 @@ def test_self_referential_foreign_key(fresh_db):
     assert [] == fresh_db.table_names()
     table = fresh_db.create_table(
         "test_table",
-        columns={
-            "id": int,
-            "ref": int,
-        },
+        columns={"ref": int},
         pk="id",
         foreign_keys=(("ref", "test_table", "id"),),
     )
@@ -465,23 +466,9 @@ def test_add_foreign_keys(fresh_db):
         [{"title": "Hedgehogs of the world", "author_id": 1, "category_id": 1}]
     )
     assert [] == fresh_db["books"].foreign_keys
-    fresh_db.add_foreign_keys(
-        [
-            ("books", "author_id", "authors", "id"),
-            ("books", "category_id", "categories", "id"),
-        ]
-    )
-    assert [
-        ForeignKey(
-            table="books", column="author_id", other_table="authors", other_column="id"
-        ),
-        ForeignKey(
-            table="books",
-            column="category_id",
-            other_table="categories",
-            other_column="id",
-        ),
-    ] == sorted(fresh_db["books"].foreign_keys)
+    keys = [("books", "author_id", "authors", "id"), ("books", "category_id", "categories", "id")]
+    fresh_db.add_foreign_keys(iter(keys))
+    assert sorted(fresh_db["books"].foreign_keys) == keys
 
 
 def test_add_column_foreign_key(fresh_db):
@@ -593,7 +580,7 @@ def test_add_missing_columns_case_insensitive(fresh_db):
 def test_insert_replace_rows_alter_table(fresh_db, use_table_factory):
     first_row = {"id": 1, "title": "Hedgehogs of the world", "author_id": 1}
     next_rows = [
-        {"id": 1, "title": "Hedgehogs of the World", "species": "hedgehogs"},
+        {"id": 1, "title": "Hedgehogs of the World", "species": "hedgehogs", "num_species": None},
         {"id": 2, "title": "Squirrels of the World", "num_species": 200},
         {
             "id": 3,
@@ -963,6 +950,8 @@ def test_insert_hash_id_columns(fresh_db, use_table_factory):
     ).last_pk
     assert id2 == expected_hash
     assert dogs.count == 1
+    dogs.create({"name": str, "twitter": str, "age": int}, hash_id_columns=("name", "twitter"), transform=True)
+    assert dogs.get(expected_hash)["age"] == 6
 
 
 def test_vacuum(fresh_db):
@@ -1089,13 +1078,12 @@ def test_drop_ignore(fresh_db):
     view.drop(ignore=True)
 
 
-def test_insert_all_empty_list(fresh_db):
-    fresh_db["t"].insert({"foo": 1})
-    assert fresh_db["t"].count == 1
-    fresh_db["t"].insert_all([])
-    assert fresh_db["t"].count == 1
-    fresh_db["t"].insert_all([], replace=True)
-    assert fresh_db["t"].count == 1
+@pytest.mark.parametrize("options", [{}, dict(replace=True), dict(truncate=True)])
+def test_insert_all_empty_list(fresh_db, options):
+    t = fresh_db["t"].insert({"foo": 1})
+    t.insert_all([], **options)
+    assert t.count == 1 and t.result == []
+    assert t.last_pk is None and t.last_rowid is None
 
 
 def test_insert_all_single_column(fresh_db):

@@ -92,45 +92,15 @@ def test_upsert_with_hash_id(fresh_db):
 @pytest.mark.parametrize("hash_id", (None, "custom_id"))
 def test_upsert_with_hash_id_columns(fresh_db, hash_id):
     table = fresh_db["table"]
-    table.upsert({"a": 1, "b": 2, "c": 3}, hash_id=hash_id, hash_id_columns=("a", "b"))
-    # Check the returned value
-    assert table.result == [
-        {
-            hash_id or "id": "4acc71e0547112eb432f0a36fb1924c4a738cb49",
-            "a": 1,
-            "b": 2,
-            "c": 3,
-        }
-    ]    
-    # Check the database itself  
-    assert list(table.rows) == [
-        {
-            hash_id or "id": "4acc71e0547112eb432f0a36fb1924c4a738cb49",
-            "a": 1,
-            "b": 2,
-            "c": 3,
-        }
-    ]
+    key = hash_id or "id"
+    row = dict(a=1, b=2, c=3)
+    table.upsert(row, hash_id=hash_id, hash_id_columns=("a", "b"))
     assert table.last_pk == "4acc71e0547112eb432f0a36fb1924c4a738cb49"
-    table.upsert({"a": 1, "b": 2, "c": 4}, hash_id=hash_id, hash_id_columns=("a", "b"))
-    # Check the returned value
-    assert table.result == [
-        {
-            hash_id or "id": "4acc71e0547112eb432f0a36fb1924c4a738cb49",
-            "a": 1,
-            "b": 2,
-            "c": 4,
-        }
-    ]
-    # Check the database itself
-    assert list(table.rows) == [
-        {
-            hash_id or "id": "4acc71e0547112eb432f0a36fb1924c4a738cb49",
-            "a": 1,
-            "b": 2,
-            "c": 4,
-        }
-    ]
+    expected = {key: table.last_pk, **row}
+    assert table.result == list(table.rows) == [expected]
+
+    table.upsert_all([row, dict(row, c=4)], hash_id=hash_id, hash_id_columns=iter(("a", "b")), batch_size=1)
+    assert table.result == list(table.rows) == [dict(expected, c=4)]
 
 
 def test_upsert_compound_primary_key(fresh_db):
