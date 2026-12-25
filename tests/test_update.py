@@ -35,6 +35,8 @@ def test_update_pk_table(fresh_db):
     pk = table.insert({"foo": "bar", "id": 5}, pk="id").last_pk
     assert 5 == pk
     assert [{"id": 5, "foo": "baz"}] == table.update(pk, {"foo": "baz"}).result
+    fresh_db.execute("CREATE TRIGGER skip_update BEFORE UPDATE ON [table] BEGIN SELECT RAISE(IGNORE); END")
+    assert table.update(pk, {"foo": "skipped"}).result == []
     assert [{"id": 5, "foo": "baz"}] == list(table.rows)
 
 

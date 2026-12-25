@@ -215,7 +215,7 @@ def _with_primary_key(fields, pk, hash_id, hash_id_columns):
 
 class Database:
     """
-    Wrapper for a SQLite database connection that adds a variety of useful utility methods.
+    Open a database with Python's `sqlite3` driver, or wrap an existing `sqlite3.Connection`.
 
     To create an instance::
 
@@ -225,7 +225,7 @@ class Database:
         dB = Database(memory=True)
 
     :param filename_or_conn: String path to a file, or a ``pathlib.Path`` object, or a
-      ``sqlite3`` connection
+      connection from the database driver
     :param memory: set to ``True`` to create an in-memory database
     :param memory_name: creates a named in-memory database that can be shared across multiple connections
     :param recreate: set to ``True`` to delete and recreate a file database (**dangerous**)
@@ -240,10 +240,27 @@ class Database:
 
     _counts_table_name = "_counts"
     use_counts_table = False
+    _sql_error = _counts_error = OperationalError
+    _unsupported_function = sqlite3.NotSupportedError
+    _foreign_key_actions = ""
+
+    def _connect(self, filename, uri=False):
+        return sqlite3.connect(filename, uri=uri, check_same_thread=filename==":memory:", isolation_level=None)
+
+    def _set_recursive_triggers(self, enabled):
+        if enabled: self.execute("PRAGMA recursive_triggers=on;")
+
+    def _pragma(self, name, value=None):
+        suffix = "" if value is None else f"={value}"
+        row = self.execute(f"PRAGMA {name}{suffix};").fetchone()
+        if row: return row[0]
+
+    def _create_function(self, name, arity, fn, **kwargs):
+        self.conn.create_function(name, arity, fn, **kwargs)
 
     def __init__(
         self,
-        filename_or_conn: Optional[Union[str, pathlib.Path, sqlite3.Connection]] = None,
+        filename_or_conn=None,
         memory: bool = False,
         memory_name: Optional[str] = None,
         recreate: bool = False,
@@ -256,15 +273,9 @@ class Database:
             filename_or_conn is None and (memory or memory_name)
         ), "Either specify a filename_or_conn or pass memory=True"
         if memory_name:
-            uri = "file:{}?mode=memory&cache=shared".format(memory_name)
-            self.conn = sqlite3.connect(
-                uri,
-                uri=True,
-                check_same_thread=False,
-                isolation_level=None
-            )
+            self.conn = self._connect(f"file:{memory_name}?mode=memory&cache=shared", uri=True)
         elif memory or filename_or_conn == ":memory:":
-            self.conn = sqlite3.connect(":memory:", isolation_level=None)
+            self.conn = self._connect(":memory:")
         elif isinstance(filename_or_conn, (str, pathlib.Path)):
             if recreate and os.path.exists(filename_or_conn):
                 try:
@@ -272,9 +283,9 @@ class Database:
                 except OSError:
                     # Avoid mypy and __repr__ errors, see:
                     # https://github.com/simonw/sqlite-utils/issues/503
-                    self.conn = sqlite3.connect(":memory:", isolation_level=None)
+                    self.conn = self._connect(":memory:")
                     raise
-            self.conn = sqlite3.connect(str(filename_or_conn), check_same_thread=False, isolation_level=None)
+            self.conn = self._connect(str(filename_or_conn))
         else:
             assert not recreate, "recreate cannot be used with connections, only paths"
             self.conn = filename_or_conn
@@ -282,8 +293,7 @@ class Database:
             self.conn.__enter__ = __conn_enter__
             self.conn.__exit__ = __conn_exit__
         self._tracer = tracer
-        if recursive_triggers:
-            self.execute("PRAGMA recursive_triggers=on;")
+        self._set_recursive_triggers(recursive_triggers)
         self._registered_functions: set = set()
         self.use_counts_table = use_counts_table
         self.strict = strict
@@ -383,19 +393,10 @@ class Database:
             arity = len(inspect.signature(fn).parameters)
             if not replace and (fn_name, arity) in self._registered_functions:
                 return fn
-            kwargs = {}
-            registered = False
-            if deterministic:
-                # Try this, but fall back if sqlite3.NotSupportedError
-                try:
-                    self.conn.create_function(
-                        fn_name, arity, fn, **dict(kwargs, deterministic=True)
-                    )
-                    registered = True
-                except sqlite3.NotSupportedError:
-                    pass
-            if not registered:
-                self.conn.create_function(fn_name, arity, fn, **kwargs)
+            try: self._create_function(fn_name, arity, fn, deterministic=deterministic)
+            except self._unsupported_function:
+                if not deterministic: raise
+                self._create_function(fn_name, arity, fn)
             self._registered_functions.add((fn_name, arity))
             return fn
 
@@ -426,6 +427,17 @@ class Database:
         """
         return self.execute(sql, where_args or []).fetchone()[0]
 
+    def item(self, sql:str, where_args: Optional[Union[Iterable, dict]] = None):
+        """
+        Execute ``sql`` and return a single field from a single row
+        """
+        row = self.execute(sql, (where_args or [])).fetchall()
+        if len(row)==0: raise NotFoundError
+        elif len(row) > 1: raise ValueError(f"Not unique: {len(row)} results")
+        res = row[0]
+        if len(res) > 1: raise ValueError(f"Too many fields: {len(res)} fields")
+        return res[0]
+
     def query(
         self, sql: str, params: Optional[Union[Iterable, dict]] = None
     ) -> Generator[dict, None, None]:
@@ -436,17 +448,19 @@ class Database:
         :param params: Parameters to use in that query - an iterable for ``where id = ?``
           parameters, or a dictionary for ``where id = :id``
         """
-        cursor = self.execute(sql, tuple(params or tuple()))
-        if cursor.description is None: return []
+        cursor = self.execute(sql, params if isinstance(params, dict) else tuple(params or ()))
+        yield from self._rows(cursor)
+
+    def _rows(self, cursor):
+        if cursor.description is None: return
         keys = [d[0] for d in cursor.description]
-        for row in cursor:
-            yield dict(zip(keys, row))
+        for row in cursor: yield dict(zip(keys, row))
 
     def execute(
         self, sql: str, parameters: Optional[Union[Iterable, dict]] = None
-    ) -> sqlite3.Cursor:
+    ):
         """
-        Execute SQL query and return a ``sqlite3.Cursor``.
+        Execute a SQL statement and return the driver's cursor.
 
         :param sql: SQL query to execute
         :param parameters: Parameters to use in that query - an iterable for ``where id = ?``
@@ -493,10 +507,10 @@ class Database:
         :param table_name: Name of the table
         """
         if table_name in self.view_names():
-            return View(self, table_name, **kwargs)
+            return self.view_cls(self, table_name, **kwargs)
         else:
             kwargs.setdefault("strict", self.strict)
-            return Table(self, table_name, **kwargs)
+            return self.table_cls(self, table_name, **kwargs)
 
     def quote(self, value: str) -> str:
         """
@@ -692,7 +706,7 @@ class Database:
             sql += " where [table] in ({})".format(", ".join("?" for table in tables))
         try:
             return {r[0]: r[1] for r in self.execute(sql, tables).fetchall()}
-        except OperationalError:
+        except self._counts_error:
             return {}
 
     def reset_counts(self):
@@ -783,7 +797,7 @@ class Database:
             if col in not_null: parts.append("NOT NULL")
             if defaults.get(col) is not None: parts.append(f"DEFAULT {self.quote_default_value(defaults[col])}")
             if fk := references.get(col):
-                parts.append(f"REFERENCES [{fk.other_table}]([{fk.other_column}])")
+                parts.append(f"REFERENCES [{fk.other_table}]([{fk.other_column}]){self._foreign_key_actions}")
             definitions.append(" ".join(parts))
         if pk and not isinstance(pk, str): definitions.append(f"PRIMARY KEY ({_cols_sql(pk)})")
         body = ",\n   ".join(definitions)
@@ -1064,10 +1078,7 @@ class Queryable:
             raise ValueError("Cannot use offset without limit")
         if offset is not None:
             sql += f" offset {offset}"
-        cursor = self.db.execute(sql, where_args or [])
-        columns = [c[0] for c in cursor.description]
-        for row in cursor:
-            yield dict(zip(columns, row))
+        yield from self.db.query(sql, where_args)
 
     def pks_and_rows_where(
         self,
@@ -1120,7 +1131,7 @@ class Queryable:
 
 class Table(Queryable):
     """
-    A Table class instance represents a sqlite3 table that may or may not exist in the database. The Table class instance may or may not represent some of the rows of the database table. After some mutations (INSERT/UPDATE/UPSERT) the changed records the Table class instance can be iterated over, returning during each iteration providing a `dict` representation of the current record.
+    A table can exist as a Python object before its first insert creates it in SQLite. Writes return the table itself. Read `result` for the returned rows and `last_pk` for the key after a single insert.
 
     Tables should usually be initialized using the ``db.table(table_name)`` or ``db[table_name]`` methods.
 
@@ -1149,9 +1160,10 @@ class Table(Queryable):
     last_rowid: Optional[int] = None
     #: The primary key of the last inserted, updated or selected row.
     last_pk: Optional[Any] = None
-    # This allows us to preserve the historical design of the Table class
-    # in sqlite-minutils while also introducting use of RETURNING *.
-    result: List[Dict] = []    
+    result: List[Dict]
+
+    def _prepare_records(self, records): return fix_square_braces(records)
+    def _decode_default_value(self, value): return decode_default_value(value)
 
     def __init__(
         self,
@@ -1174,23 +1186,11 @@ class Table(Queryable):
         strict: bool = False,
     ):
         super().__init__(db, name)
-        self._defaults = dict(
-            pk=pk,
-            foreign_keys=foreign_keys,
-            column_order=column_order,
-            not_null=not_null,
-            defaults=defaults,
-            batch_size=batch_size,
-            hash_id=hash_id,
-            hash_id_columns=tuple(hash_id_columns) if hash_id_columns is not None else None,
-            alter=alter,
-            ignore=ignore,
-            replace=replace,
-            extracts=extracts,
-            conversions=conversions or {},
-            columns=columns,
-            strict=strict,
-        )
+        self.result = []
+        if hash_id_columns is not None: hash_id_columns = tuple(hash_id_columns)
+        self._defaults = dict(pk=pk, foreign_keys=foreign_keys, column_order=column_order, not_null=not_null, defaults=defaults,
+                              batch_size=batch_size, hash_id=hash_id, hash_id_columns=hash_id_columns, alter=alter,
+                              ignore=ignore, replace=replace, extracts=extracts, conversions=conversions or {}, columns=columns, strict=strict)
 
     def __repr__(self) -> str:
         return "<Table {}{}>".format(
@@ -1333,7 +1333,7 @@ class Table(Queryable):
     def default_values(self) -> Dict[str, Any]:
         "``{column_name: default_value}`` dictionary of default values for columns in this table."
         return {
-            column.name: _decode_default_value(column.default_value)
+            column.name: self._decode_default_value(column.default_value)
             for column in self.columns
             if column.default_value is not None
         }
@@ -1407,20 +1407,13 @@ class Table(Queryable):
         return self._rebuild(sqls)
 
     def _rebuild(self, sqls):
-        pragma_foreign_keys_was_on = self.db.execute("PRAGMA foreign_keys").fetchone()[
-            0
-        ]
+        foreign_keys = self.db._pragma("foreign_keys")
         try:
-            if pragma_foreign_keys_was_on:
-                self.db.execute("PRAGMA foreign_keys=0;")
-            for sql in sqls:
-                self.db.execute(sql)
-            # Run the foreign_key_check before we commit
-            if pragma_foreign_keys_was_on:
-                self.db.execute("PRAGMA foreign_key_check;")
+            if foreign_keys: self.db._pragma("foreign_keys", 0)
+            for sql in sqls: self.db.execute(sql)
+            if foreign_keys: self.db._pragma("foreign_key_check")
         finally:
-            if pragma_foreign_keys_was_on:
-                self.db.execute("PRAGMA foreign_keys=1;")
+            if foreign_keys: self.db._pragma("foreign_keys", 1)
         return self
 
     def transform_sql(
@@ -1611,7 +1604,7 @@ class Table(Queryable):
             try:
                 self.db.execute(f"{prefix} [{name}]\n    ON [{self.name}] ({cols});")
                 break
-            except OperationalError as e:
+            except self.db._sql_error as e:
                 if not (find_unique_name and str(e).startswith("index ") and str(e).endswith(" already exists")): raise
         if analyze: self.db.analyze(name)
         return self
@@ -1693,7 +1686,7 @@ class Table(Queryable):
         """
         try:
             self.db.execute("DROP TABLE [{}]".format(self.name))
-        except sqlite3.OperationalError:
+        except self.db._sql_error:
             if not ignore:
                 raise
 
@@ -1799,7 +1792,7 @@ class Table(Queryable):
                 table_quoted=self.db.quote(self.name),
             )
         )
-        self.db.conn.executescript(sql)
+        self.db.executescript(sql)
         self.db.use_counts_table = True
 
     @property
@@ -2102,7 +2095,7 @@ class Table(Queryable):
         if where_args:
             args.update(where_args)
 
-        cursor = self.db.execute(
+        yield from self.db.query(
             self.search_sql(
                 order_by=order_by,
                 columns=columns,
@@ -2112,9 +2105,6 @@ class Table(Queryable):
             ),
             args,
         )
-        columns = [c[0] for c in cursor.description]
-        for row in cursor:
-            yield dict(zip(columns, row))
 
     def value_or_default(self, key, value):
         return self._defaults[key] if value is DEFAULT else value
@@ -2161,14 +2151,14 @@ class Table(Queryable):
             self.analyze()
         return self
 
-    def _update_sql(self, columns, pks, conversions):
+    def _update_sql(self, columns, pks, conversions, scope=()):
         sets = ", ".join(f"[{k}] = {conversions.get(k, '?')}" for k in columns)
-        where = " AND ".join(f"[{k}] = ?" for k in pks)
+        where = " AND ".join([f"[{k}] = ?" for k in pks] + [f"[{k}] IS ?" for k in scope])
         return f"UPDATE [{self.name}] SET {sets} WHERE {where} RETURNING *"
 
     def _write_returning(self, sql, params, records, alter):
         try: return self.db.execute_returning_dicts(sql, params)
-        except OperationalError as e:
+        except self.db._sql_error as e:
             if not alter or " column" not in str(e): raise
             self.add_missing_columns(records)
             return self.db.execute_returning_dicts(sql, params)
@@ -2179,25 +2169,33 @@ class Table(Queryable):
         updates: Optional[dict] = None, # New values by column
         alter: bool = False, # Add missing columns
         conversions: Optional[dict] = None, # SQL expressions by column, e.g. `{"name": "upper(?)"}`
+        update_scope: Optional[dict] = None, # Additional column values that the existing row must match
     ) -> "Table":
         """Update the row with this primary key. Raise `NotFoundError` if it doesn't exist."""
         if not isinstance(pk_values, (list, tuple)): pk_values = [pk_values]
         self.get(pk_values)
         if not updates: return self
-        validate_column_names(updates)
-        sql = self._update_sql(updates, self.pks, conversions or {})
-        args = [jsonify_if_needed(v) for v in updates.values()] + list(pk_values)
+        scope, conversions = update_scope or {}, conversions or {}
+        validate_column_names([*updates, *scope])
+        if scope.keys() & conversions.keys(): raise ValueError("Cannot transform update scope columns")
+        sql = self._update_sql(updates, self.pks, conversions, scope)
+        args = [jsonify_if_needed(v) for v in updates.values()] + [*pk_values, *scope.values()]
+        self.result = []
         self.result = self._write_returning(sql, args, [updates], alter)
+        if scope and not self.result: raise NotFoundError(self.name)
         return self
 
     def build_insert_queries_and_params(
         self, extracts, chunk, all_columns, hash_id, hash_id_columns, upsert, pk,
-        conversions, replace, ignore,
+        conversions, replace, ignore, upsert_scope=(),
     ):
         """Build (SQL, parameters) pairs for a batch, resolving extracted values to lookup table keys."""
         if isinstance(conversions, tuple): conversions = dict(conversions)  # Cached table defaults
         extracts = resolve_extracts(extracts)
         pks = listify(pk)
+        upsert_scope = tuple(upsert_scope)
+        if any(k in conversions or k in extracts for k in upsert_scope):
+            raise ValueError("Cannot transform upsert scope columns")
 
         def value(record, key):
             val = hash_record(record, hash_id_columns) if key == hash_id and key not in record else record.get(key)
@@ -2207,16 +2205,18 @@ class Table(Queryable):
 
         conflict = suffix = ""
         if upsert:
-            for col in pks:
+            for col in (*pks, *upsert_scope):
                 if col not in all_columns: raise KeyError(col)
             updates = [c for c in all_columns if c not in pks]
             # SQLite checks NOT NULL before ON CONFLICT. A partial record can only update an existing row.
             if updates and any(c.notnull and c.default_value is None and c.name not in all_columns for c in self.columns):
-                update = self._update_sql(updates, pks, conversions)
-                return [(update, [value(record, k) for k in updates + pks]) for record in chunk]
+                update = self._update_sql(updates, pks, conversions, upsert_scope)
+                return [(update, [value(record, k) for k in (*updates, *pks, *upsert_scope)]) for record in chunk]
             suffix = f" ON CONFLICT ({_cols_sql(pks)}) DO "
+            if upsert_scope: updates = all_columns
             if updates: suffix += "UPDATE SET " + ", ".join(f"[{c}] = excluded.[{c}]" for c in updates)
             else: suffix += "NOTHING"
+            if upsert_scope: suffix += " WHERE " + " AND ".join(f"[{k}] IS excluded.[{k}]" for k in upsert_scope)
         else: conflict = "OR REPLACE " if replace else "OR IGNORE " if ignore else ""
         if not all_columns: return [(f"INSERT {conflict}INTO [{self.name}] DEFAULT VALUES RETURNING *;", []) for _ in chunk]
         params = ", ".join(conversions.get(col, "?") for col in all_columns)
@@ -2226,15 +2226,15 @@ class Table(Queryable):
 
     def insert_chunk(
         self, alter, extracts, chunk, all_columns, hash_id, hash_id_columns, upsert, pk,
-        conversions, replace, ignore, *, schema_rows=None, # Full batch for inferring new column types with alter=True
+        conversions, replace, ignore, upsert_scope=(), *, schema_rows=None, # Full batch for inferring new column types with alter=True
     ) -> List[Dict]:
         """Write one batch and return the rows from its INSERT and UPDATE statements."""
         def write(batch):
             queries = self.build_insert_queries_and_params(extracts, batch, all_columns, hash_id, hash_id_columns,
-                                                          upsert, pk, conversions, replace, ignore)
+                                                          upsert, pk, conversions, replace, ignore, upsert_scope)
             for sql, params in queries:
                 try: records.extend(self._write_returning(sql, params, schema_rows or chunk, alter))
-                except OperationalError as e:
+                except self.db._sql_error as e:
                     # Later rows can have more columns than the first row used to size the batch.
                     if str(e) != "too many SQL variables" or len(queries) != 1 or len(batch) == 1: raise
                     mid = len(batch) // 2
@@ -2243,10 +2243,13 @@ class Table(Queryable):
 
         records = []
         write(chunk)
-        if upsert and len(records)<len(chunk) and set(all_columns).difference(listify(pk)):
+        if upsert and len(records)<len(chunk) and (upsert_scope or set(all_columns).difference(listify(pk))):
             self.result = []
             raise NotFoundError(self.name)
         return records
+
+    def _write_options(self, args):
+        return {k:v for k,v in args.items() if k in self._defaults and v is not DEFAULT}
 
     def insert(
         self,
@@ -2267,9 +2270,7 @@ class Table(Queryable):
         strict: Optional[Union[bool, Default]] = DEFAULT, # Create a STRICT table
     ) -> "Table":
         """Insert one record, creating the table if needed. Omitted options use the defaults set on this `Table`."""
-        return self.insert_all([record], pk=pk, foreign_keys=foreign_keys, column_order=column_order, not_null=not_null,
-                               defaults=defaults, hash_id=hash_id, hash_id_columns=hash_id_columns, alter=alter, ignore=ignore,
-                               replace=replace, extracts=extracts, conversions=conversions, columns=columns, strict=strict)
+        return self.insert_all([record], **self._write_options(locals()))
 
     def insert_all(
         self,
@@ -2292,17 +2293,19 @@ class Table(Queryable):
         upsert=False, # Update existing rows by primary key
         analyze=False, # Run ANALYZE after insertion
         strict=DEFAULT,
+        upsert_scope=(), # Column names that must match on conflict for a single-row upsert
     ) -> "Table":
         """Insert rows in batches, inferring a new table's columns from the first batch. See `insert` for the shared options.
 
         Omit a field for its default, or pass `None` for NULL. Use a transaction for atomic batches: different fields mean separate statements.
+        A scoped upsert raises `NotFoundError` if a row with the same key has different scope values.
         """
-        schema = {k: self.value_or_default(k, v) for k,v in locals().items() if k in self._defaults}
-        batch_size, columns = schema.pop("batch_size"), schema.pop("columns")
-        alter, conversions = schema.pop("alter"), schema.pop("conversions") or {}
-        ignore, replace = schema.pop("ignore"), schema.pop("replace")
-        pk, extracts = schema["pk"], schema["extracts"]
-        hash_id, hash_id_columns = schema["hash_id"], schema["hash_id_columns"]
+        options = self._defaults | self._write_options(locals())
+        return self._insert_all(records, truncate, analyze, upsert, upsert_scope, **options)
+
+    def _insert_all(self, records, truncate, analyze, upsert, upsert_scope, batch_size, columns,
+                    alter, conversions, ignore, replace, **schema):
+        pk, hash_id, hash_id_columns = schema["pk"], schema["hash_id"], schema["hash_id_columns"]
         if isinstance(hash_id_columns, Iterator): hash_id_columns = schema["hash_id_columns"] = tuple(hash_id_columns)
 
         if hash_id_columns and hash_id is None: hash_id = "id"
@@ -2311,16 +2314,22 @@ class Table(Queryable):
         if hash_id: pk = hash_id
         if upsert and not pk: raise PrimaryKeyRequired("upsert() requires a pk")
 
-        records = fix_square_braces(records)
+        records = self._prepare_records(records)
         first = next(records, None)
         self.last_rowid = self.last_pk = None
         if first is None:
             self.result = []
             return self
+        if upsert_scope:
+            if not upsert or truncate or replace or ignore:
+                raise ValueError("upsert_scope requires upsert=True without truncate, replace or ignore")
+            if next(records, None) is not None: raise NotImplementedError("Scoped upserts accept only one row")
         assert len(first) <= SQLITE_MAX_VARS, f"Rows can have a maximum of {SQLITE_MAX_VARS} columns"
         batch_size = max(1, min(batch_size, SQLITE_MAX_VARS // max(1, len(first))))
         exists = self.exists()
         if truncate and exists: self.db.execute(f"DELETE FROM [{self.name}];")
+        write = dict(pk=pk, hash_id=hash_id, hash_id_columns=hash_id_columns, extracts=schema["extracts"],
+                     conversions=conversions or {}, alter=alter, ignore=ignore, replace=replace, upsert=upsert, upsert_scope=upsert_scope)
         rows, processed = [], 0
         for batch in chunks(itertools.chain([first], records), batch_size):
             chunk = list(batch)
@@ -2332,8 +2341,7 @@ class Table(Queryable):
             for fields, group in itertools.groupby(chunk, key=frozenset):
                 names = sorted(fields - {hash_id})
                 if hash_id: names.insert(0, hash_id)
-                rows.extend(self.insert_chunk(alter, extracts, list(group), names, hash_id, hash_id_columns,
-                                              upsert, pk, conversions, replace, ignore, schema_rows=chunk))
+                rows.extend(self.insert_chunk(chunk=list(group), all_columns=names, schema_rows=chunk, **write))
 
         if processed == 1 and rows:
             if not upsert or (isinstance(pk, str) and not hash_id): self.last_rowid = self.db.get_last_rowid()
@@ -2351,82 +2359,17 @@ class Table(Queryable):
         self.result = rows
         return self
 
-    def upsert(
-        self,
-        record,
-        pk=DEFAULT,
-        foreign_keys=DEFAULT,
-        column_order=DEFAULT,
-        not_null=DEFAULT,
-        defaults=DEFAULT,
-        hash_id=DEFAULT,
-        hash_id_columns=DEFAULT,
-        alter=DEFAULT,
-        extracts=DEFAULT,
-        conversions=DEFAULT,
-        columns=DEFAULT,
-        strict=DEFAULT,
-    ) -> "Table":
-        """
-        Like ``.insert()`` but performs an ``UPSERT``, where records are inserted if they do not exist and updated if they DO exist, based on matching against their primary key.
+    def upsert(self, record, pk=DEFAULT, foreign_keys=DEFAULT, column_order=DEFAULT, not_null=DEFAULT, defaults=DEFAULT,
+               hash_id=DEFAULT, hash_id_columns=DEFAULT, alter=DEFAULT, extracts=DEFAULT, conversions=DEFAULT,
+               columns=DEFAULT, strict=DEFAULT) -> "Table":
+        """Insert one record or update the supplied columns if its primary key exists. See `insert` for shared options."""
+        return self.insert_all([record], upsert=True, **self._write_options(locals()))
 
-        See :ref:`python_api_upsert`.
-        """
-        return self.upsert_all(
-            [record],
-            pk=pk,
-            foreign_keys=foreign_keys,
-            column_order=column_order,
-            not_null=not_null,
-            defaults=defaults,
-            hash_id=hash_id,
-            hash_id_columns=hash_id_columns,
-            alter=alter,
-            extracts=extracts,
-            conversions=conversions,
-            columns=columns,
-            strict=strict,
-        )
-
-    def upsert_all(
-        self,
-        records,
-        pk=DEFAULT,
-        foreign_keys=DEFAULT,
-        column_order=DEFAULT,
-        not_null=DEFAULT,
-        defaults=DEFAULT,
-        batch_size=DEFAULT,
-        hash_id=DEFAULT,
-        hash_id_columns=DEFAULT,
-        alter=DEFAULT,
-        extracts=DEFAULT,
-        conversions=DEFAULT,
-        columns=DEFAULT,
-        analyze=False,
-        strict=DEFAULT,
-    ) -> "Table":
-        """
-        Like ``.upsert()`` but can be applied to a list of records.
-        """
-        return self.insert_all(
-            records,
-            pk=pk,
-            foreign_keys=foreign_keys,
-            column_order=column_order,
-            not_null=not_null,
-            defaults=defaults,
-            batch_size=batch_size,
-            hash_id=hash_id,
-            hash_id_columns=hash_id_columns,
-            alter=alter,
-            extracts=extracts,
-            conversions=conversions,
-            columns=columns,
-            upsert=True,
-            analyze=analyze,
-            strict=strict,
-        )
+    def upsert_all(self, records, pk=DEFAULT, foreign_keys=DEFAULT, column_order=DEFAULT, not_null=DEFAULT, defaults=DEFAULT,
+                   batch_size=DEFAULT, hash_id=DEFAULT, hash_id_columns=DEFAULT, alter=DEFAULT, extracts=DEFAULT,
+                   conversions=DEFAULT, columns=DEFAULT, analyze=False, strict=DEFAULT) -> "Table":
+        """Apply `upsert` to an iterable of records. See `insert_all` for batch options."""
+        return self.insert_all(records, upsert=True, analyze=analyze, **self._write_options(locals()))
 
     def add_missing_columns(self, records: Iterable[Dict[str, Any]]) -> "Table":
         needed_columns = suggest_column_types(records)
@@ -2459,7 +2402,7 @@ class Table(Queryable):
 
         An optional second argument can be provided with more ``name: value`` pairs to be included only if the record is being created for the first time. These will be ignored on subsequent lookup calls for records that already exist.
 
-        All other keyword arguments are passed through to ``.insert()``.
+        All other keyword arguments are passed through to ``.insert_all()``.
 
         See :ref:`python_api_lookup_tables` for more details.
 
@@ -2468,52 +2411,19 @@ class Table(Queryable):
         :param strict: Boolean, apply STRICT mode if creating the table.
         """
         assert isinstance(lookup_values, dict)
-        if extra_values is not None:
-            assert isinstance(extra_values, dict)
-        combined_values = dict(lookup_values)
-        if extra_values is not None:
-            combined_values.update(extra_values)
-        if self.exists():
-            self.add_missing_columns([combined_values])
-            unique_column_sets = [set(i.columns) for i in self.indexes]
-            if set(lookup_values.keys()) not in unique_column_sets:
+        assert extra_values is None or isinstance(extra_values, dict)
+        values = lookup_values | (extra_values or {})
+        exists = self.exists()
+        if exists:
+            self.add_missing_columns([values])
+            if not any(set(i.columns) == lookup_values.keys() for i in self.indexes):
                 self.create_index(lookup_values.keys(), unique=True)
-            wheres = ["[{}] = ?".format(column) for column in lookup_values]
-            rows = list(
-                self.rows_where(
-                    " and ".join(wheres), [value for _, value in lookup_values.items()]
-                )
-            )
-            try:
-                return rows[0][pk]
-            except IndexError:
-                return self.insert(
-                    combined_values,
-                    pk=pk,
-                    foreign_keys=foreign_keys,
-                    column_order=column_order,
-                    not_null=not_null,
-                    defaults=defaults,
-                    extracts=extracts,
-                    conversions=conversions,
-                    columns=columns,
-                    strict=strict,
-                ).last_pk
-        else:
-            pk = self.insert(
-                combined_values,
-                pk=pk,
-                foreign_keys=foreign_keys,
-                column_order=column_order,
-                not_null=not_null,
-                defaults=defaults,
-                extracts=extracts,
-                conversions=conversions,
-                columns=columns,
-                strict=strict,
-            ).last_pk
-            self.create_index(lookup_values.keys(), unique=True)
-            return pk
+            where = " and ".join(f"[{k}] = ?" for k in lookup_values)
+            row = next(self.rows_where(where, list(lookup_values.values()), limit=1), None)
+            if row is not None: return row[pk]
+        self.insert_all([values], **self._write_options(locals()))
+        if not exists: self.create_index(lookup_values.keys(), unique=True)
+        return self.last_pk
 
     def m2m(
         self,
@@ -2546,59 +2456,27 @@ class Table(Queryable):
         :param alter: Set to ``True`` to add any missing columns on ``other_table`` if that table
           already exists.
         """
-        if isinstance(other_table, str):
-            other_table = cast(Table, self.db.table(other_table, pk=pk))
+        if isinstance(other_table, str): other_table = self.db.table(other_table, pk=pk)
+        assert (record_or_iterable is None) != (lookup is None), "Provide lookup= or record, not both"
         our_id = self.last_pk
-        if lookup is not None:
-            assert record_or_iterable is None, "Provide lookup= or record, not both"
+        tables = sorted([self.name, other_table.name])
+        if m2m_table is None:
+            candidates = self.db.m2m_table_candidates(*tables)
+            if len(candidates) > 1:
+                raise NoObviousTable(f"No single obvious m2m table for {self.name}, {other_table.name} - use m2m_table= parameter")
+            m2m_table = candidates[0] if candidates else "_".join(tables)
+        columns = [f"{t}_id" for t in tables]
+        links = self.db.table(m2m_table, pk=columns, foreign_keys=columns)
+
+        def link(key):
+            links.insert({f"{other_table.name}_id": key, f"{self.name}_id": our_id}, replace=True)
+
+        if lookup is not None: link(other_table.lookup(lookup))
         else:
-            assert record_or_iterable is not None, "Provide lookup= or record, not both"
-        tables = list(sorted([self.name, other_table.name]))
-        columns = ["{}_id".format(t) for t in tables]
-        if m2m_table is not None:
-            m2m_table_name = m2m_table
-        else:
-            # Detect if there is a single, unambiguous option
-            candidates = self.db.m2m_table_candidates(self.name, other_table.name)
-            if len(candidates) == 1:
-                m2m_table_name = candidates[0]
-            elif len(candidates) > 1:
-                raise NoObviousTable(
-                    "No single obvious m2m table for {}, {} - use m2m_table= parameter".format(
-                        self.name, other_table.name
-                    )
-                )
-            else:
-                # If not, create a new table
-                m2m_table_name = m2m_table or "{}_{}".format(*tables)
-        m2m_table_obj = self.db.table(m2m_table_name, pk=columns, foreign_keys=columns)
-        if lookup is None:
-            # if records is only one record, put the record in a list
-            if isinstance(record_or_iterable, Mapping):
-                records = [record_or_iterable]
-            else:
-                records = cast(List, record_or_iterable)
-            # Ensure each record exists in other table
+            records = [record_or_iterable] if isinstance(record_or_iterable, Mapping) else record_or_iterable
             for record in records:
-                id = other_table.insert(
-                    cast(dict, record), pk=pk, replace=True, alter=alter
-                ).last_pk
-                m2m_table_obj.insert(
-                    {
-                        "{}_id".format(other_table.name): id,
-                        "{}_id".format(self.name): our_id,
-                    },
-                    replace=True,
-                )
-        else:
-            id = other_table.lookup(lookup)
-            m2m_table_obj.insert(
-                {
-                    "{}_id".format(other_table.name): id,
-                    "{}_id".format(self.name): our_id,
-                },
-                replace=True,
-            )
+                other_table.insert_all([record], pk=pk, replace=True, alter=alter)
+                if other_table.result: link(other_table.last_pk)
         return self
 
     def analyze(self):
@@ -2640,50 +2518,25 @@ class Table(Queryable):
     def add_geometry_column(
         self,
         column_name: str,
-        geometry_type: str,
-        srid: int = 4326,
-        coord_dimension: str = "XY",
-        not_null: bool = False,
-    ) -> bool:
+        geometry_type: str, # SpatiaLite type, e.g. `POINT`, `POLYGON` or `GEOMETRY`
+        srid: int = 4326, # Spatial reference ID (4326 is WGS84)
+        coord_dimension: str = "XY", # Use `XYZ` for three dimensions
+        not_null: bool = False, # Require a geometry for each row
+    ) -> bool: # True if SpatiaLite added the column
+        """Add a geometry column to an existing table after calling `db.init_spatialite()`.
+
+        ```python
+        from sqlite_minutils.db import Database
+        from sqlite_minutils.utils import find_spatialite
+
+        db = Database("mydb.db")
+        db.init_spatialite(find_spatialite())
+        table = db["locations"].create({"name": str})
+        table.add_geometry_column("geometry", "POINT")
+        ```
         """
-        In SpatiaLite, a geometry column can only be added to an existing table. To do so, use ``table.add_geometry_column``, passing in a geometry type.
-
-        By default, this will add a nullable column using `SRID 4326 <https://spatialreference.org/ref/epsg/wgs-84/>`__. This can be customized using the ``column_name``, ``srid`` and ``not_null`` arguments.
-
-        Returns ``True`` if the column was successfully added, ``False`` if not.
-
-        .. code-block:: python
-
-            from fastlite.db import Database
-            from fastlite.utils import find_spatialite
-
-            db = Database("mydb.db")
-            db.init_spatialite(find_spatialite())
-
-            # the table must exist before adding a geometry column
-            table = db["locations"].create({"name": str})
-            table.add_geometry_column("geometry", "POINT")
-
-        :param column_name: Name of column to add
-        :param geometry_type: Type of geometry column, for example ``"GEOMETRY"`` or ``"POINT" or ``"POLYGON"``
-        :param srid: Integer SRID, defaults to 4326 for WGS84
-        :param coord_dimension: Dimensions to use, defaults to ``"XY"`` - set to ``"XYZ"`` to work in three dimensions
-        :param not_null: Should the column be ``NOT NULL``
-        """
-        cursor = self.db.execute(
-            "SELECT AddGeometryColumn(?, ?, ?, ?, ?, ?);",
-            [
-                self.name,
-                column_name,
-                srid,
-                geometry_type,
-                coord_dimension,
-                int(not_null),
-            ],
-        )
-
-        result = cursor.fetchone()
-        return result and bool(result[0])
+        args = (self.name, column_name, srid, geometry_type, coord_dimension, int(not_null))
+        return bool(self.db.item("SELECT AddGeometryColumn(?, ?, ?, ?, ?, ?);", args))
 
     def create_spatial_index(self, column_name) -> bool:
         """
@@ -2735,7 +2588,7 @@ class View(Queryable):
 
         try:
             self.db.execute("DROP VIEW [{}]".format(self.name))
-        except sqlite3.OperationalError:
+        except self.db._sql_error:
             if not ignore:
                 raise
 
@@ -2745,6 +2598,8 @@ class View(Queryable):
             "enable_fts() is supported on tables but not on views"
         )
 
+
+Database.table_cls, Database.view_cls = Table, View
 
 def jsonify_if_needed(value):
     if isinstance(value, decimal.Decimal):
@@ -2793,20 +2648,10 @@ def fix_square_braces(records: Iterable[Dict[str, Any]]):
             yield record
 
 
-def _decode_default_value(value):
-    if value.startswith("'") and value.endswith("'"):
-        # It's a string
-        return value[1:-1]
-    if value.isdigit():
-        # It's an integer
-        return int(value)
-    if value.startswith("X'") and value.endswith("'"):
-        # It's a binary string, stored as hex
-        to_decode = value[2:-1]
-        return binascii.unhexlify(to_decode)
-    # If it is a string containing a floating point number:
-    try:
-        return float(value)
-    except ValueError:
-        pass
-    return value
+def decode_default_value(value, expression=str):
+    "Decode a SQLite column default, passing non-literal expressions to `expression`."
+    if value.startswith("'") and value.endswith("'"): return value[1:-1]
+    if value.isdigit(): return int(value)
+    if value.startswith("X'") and value.endswith("'"): return binascii.unhexlify(value[2:-1])
+    try: return float(value)
+    except ValueError: return expression(value)
