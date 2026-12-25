@@ -46,6 +46,8 @@ def test_upsert_all_single_column(fresh_db):
     assert list(table.rows) == [{"name": "Cleo"}]
     assert table.pks == ["name"]
     assert table.last_pk == "Cleo"
+    table.insert_all([{"name": "Cleo"}, {"name": "Nixie"}], pk="name", upsert=True, upsert_scope=iter(()))
+    assert table.result == [{"name": "Nixie"}]
 
 
 def test_upsert_all_not_null(fresh_db):

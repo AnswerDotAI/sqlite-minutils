@@ -169,9 +169,12 @@ def test_create_table_from_example(fresh_db, example, expected_columns):
 
 def test_create_table_from_example_with_compound_primary_keys(fresh_db):
     record = {"name": "Zhang", "group": "staff", "employee_id": 2}
-    table = fresh_db["people"].insert(record, pk=("group", "employee_id"))
-    assert ["group", "employee_id"] == table.pks
-    assert record == table.get(("staff", 2))
+    table = fresh_db["people"].insert(record, pk=("employee_id", "group"))
+    assert table.last_pk == (2, "staff")
+    assert table.get(table.last_pk) == record
+    assert list(table.pks_and_rows_where()) == [(table.last_pk, record)]
+    table.transform(rename={"name": "person"})
+    assert table.pks == ["employee_id", "group"]
 
 
 @pytest.mark.parametrize(
@@ -1296,6 +1299,28 @@ def test_create_transform_add_defaults(fresh_db):
     tasks.create(dict(id=int, name=str, priority=int, status=str), pk="id", transform=True,
                  defaults=dict(name="New", priority=0, status="open"), not_null=["status"])
     assert tasks.get(1) == dict(id=1, name=None, priority=0, status="open")
+    fresh_db.execute("CREATE TRIGGER protect BEFORE DELETE ON tasks BEGIN SELECT RAISE(IGNORE); END")
+    tasks.create(dict(id=int, name=str, priority=bool, status=str), pk="id", defaults={"status": "open"}, transform=True)
+    tasks.delete(1)
+    assert tasks.count == 1
+
+
+def test_create_fts(fresh_db):
+    other = fresh_db["myXnotes"].insert(dict(body="Green"))
+    other.enable_fts(["body"])
+    notes = fresh_db["my_notes"].insert(dict(id=1, title="Purple", body="Lakes"), pk="id")
+    notes.enable_fts(iter(["title", "body"]), create_triggers=True, tokenize="porter")
+    def hits(term): return [r["id"] for r in notes.search(term, columns=iter(["id"]))]
+    assert hits("lake") == [1]
+    notes.insert(dict(id=2, title="Sunrise", body="Sky"))
+    assert hits("sunrise") == [2]
+    notes.update(2, dict(title="Sunset"))
+    assert not hits("sunrise") and hits("sunset") == [2]
+    notes.delete(2)
+    assert not hits("sunset")
+    notes.enable_fts(["body"], replace=True)
+    assert hits("lakes") == [1] and not hits("purple") and not notes.triggers
+    assert list(other.search("green"))
 
 
 def test_rename_table(fresh_db):

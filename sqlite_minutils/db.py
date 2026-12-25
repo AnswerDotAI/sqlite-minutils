@@ -14,7 +14,7 @@ from collections import namedtuple
 from operator import itemgetter
 from collections.abc import Mapping
 import contextlib, datetime, decimal, inspect, itertools, json, os, pathlib, re, secrets, textwrap
-from typing import ( cast, Any, Callable, Dict, Generator, Iterable, Union, Optional, List, Tuple,Iterator)
+from typing import ( cast, Any, Callable, Dict, Generator, Iterable, Union, Optional, List, Tuple)
 from functools import cache
 import uuid
 from fastcore.utils import listify
@@ -71,7 +71,7 @@ Describes a SQLite column returned by the  :attr:`.Table.columns` property.
     Default value for this column
 
 ``is_pk``
-    Is this column part of the primary key
+    One-based position in the primary key, or zero for a non-key column
 """
 
 ColumnDetails = namedtuple(
@@ -204,7 +204,11 @@ def __conn_enter__(self): pass
 def __conn_exit__(self, exc_type, exc_value, traceback):
     if not exc_type: self.commit()
 
-def _cols_sql(columns): return ", ".join(f"[{col}]" for col in columns)
+def _cols_sql(columns, prefix=""): return ", ".join(f"{prefix}[{col}]" for col in columns)
+
+def _pk_columns(columns): return sorted((c for c in columns if c.is_pk), key=lambda c:c.is_pk)
+def _pk_names(columns): return [c.name for c in _pk_columns(columns)]
+def _hash_columns(columns): return tuple(columns) if columns is not None else None
 
 def _with_primary_key(fields, pk, hash_id, hash_id_columns):
     if hash_id_columns and hash_id is None: hash_id = "id"
@@ -565,6 +569,10 @@ class Database:
 
         return self.quote(value)
 
+    def _same_default(self, stored, value):
+        if value is None or stored is None: return value is stored
+        return self.quote_default_value(value) in (stored, f"({stored})")
+
     def table_names(self, fts5: bool = False) -> List[str]:
         """
         List of string table names in this database.
@@ -832,13 +840,15 @@ class Database:
                 columns, pk = _with_primary_key(columns, pk, hash_id, hash_id_columns)
                 current = table.columns
                 existing = {c.name: column_affinity(c.type) for c in current}
+                target = {k: column_affinity(COLUMN_TYPE_MAPPING[t]) for k,t in columns.items()}
                 required = {c.name for c in current if c.notnull}
+                stored = {c.name: c.default_value for c in current}
                 if not isinstance(not_null, dict): not_null = dict.fromkeys(not_null or (), True)
-                if (columns != existing
+                if (target != existing
                     or (column_order and list(existing)[:len(column_order)] != list(column_order))
-                    or (pk and table.pks != listify(pk))
-                    or any((name in required) != (enabled is not False) for name,enabled in not_null.items())
-                    or (defaults and defaults != table.default_values)):
+                    or (pk and _pk_names(current) != listify(pk))
+                    or any((k in required) != (v is not False) for k,v in not_null.items())
+                    or any(not self._same_default(stored.get(k), v) for k,v in (defaults or {}).items())):
                     order = [*(column_order or ()), *existing]
                     sqls = table._rebuild_sql(current, columns, pk=pk, not_null=not_null, defaults=defaults, column_order=order)
                     table._rebuild(sqls)
@@ -1100,7 +1110,7 @@ class Queryable:
         :param limit: Integer number of rows to limit to
         :param offset: Integer for SQL offset
         """
-        pks = [c.name for c in self.columns if c.is_pk]
+        pks = _pk_names(self.columns)
         if not pks:
             select = f'rowid,{select}'
             pks = ['rowid']
@@ -1187,7 +1197,7 @@ class Table(Queryable):
     ):
         super().__init__(db, name)
         self.result = []
-        if hash_id_columns is not None: hash_id_columns = tuple(hash_id_columns)
+        hash_id_columns = _hash_columns(hash_id_columns)
         self._defaults = dict(pk=pk, foreign_keys=foreign_keys, column_order=column_order, not_null=not_null, defaults=defaults,
                               batch_size=batch_size, hash_id=hash_id, hash_id_columns=hash_id_columns, alter=alter,
                               ignore=ignore, replace=replace, extracts=extracts, conversions=conversions or {}, columns=columns, strict=strict)
@@ -1216,11 +1226,8 @@ class Table(Queryable):
 
     @property
     def pks(self) -> List[str]:
-        "Primary key columns for this table."
-        names = [column.name for column in self.columns if int(column.is_pk)]
-        if not names:
-            names = ["rowid"]
-        return names
+        "Primary key columns in key order, or a single rowid for tables without a declared key."
+        return _pk_names(self.columns) or ["rowid"]
 
     @property
     def use_rowid(self) -> bool:
@@ -1458,7 +1465,7 @@ class Table(Queryable):
         kept = [c for c in columns if c.name in target]
         changed = {c.name for c in columns if c.name not in target or renamed(c.name) != c.name}
         new_types = {renamed(k): v for k,v in target.items()}
-        if pk is DEFAULT: pk = [renamed(c.name) for c in columns if c.is_pk]
+        if pk is DEFAULT: pk = [renamed(c.name) for c in _pk_columns(columns)]
         required = {renamed(c.name) for c in kept if c.notnull}
         if isinstance(not_null, dict):
             for name, enabled in not_null.items():
@@ -1653,7 +1660,7 @@ class Table(Queryable):
                     raise AlterError("table '{}' has no column {}".format(fk, fk_col))
             else:
                 # automatically set fk_col to first primary_key of fk table
-                pks = [c for c in self.db[fk].columns if c.is_pk]
+                pks = _pk_columns(self.db[fk].columns)
                 if pks:
                     fk_col = pks[0].name
                     fk_col_type = pks[0].type
@@ -1721,7 +1728,7 @@ class Table(Queryable):
         )
 
     def guess_foreign_column(self, other_table: str):
-        pks = [c for c in self.db[other_table].columns if c.is_pk]
+        pks = _pk_columns(self.db[other_table].columns)
         if len(pks) != 1:
             raise BadPrimaryKey(
                 "Could not detect single primary key for table '{}'".format(other_table)
@@ -1825,71 +1832,25 @@ class Table(Queryable):
         :param tokenize: Custom SQLite tokenizer to use, for example ``"porter"`` to enable Porter stemming.
         :param replace: Should any existing FTS index for this table be replaced by the new one?
         """
-        create_fts_sql = (
-            textwrap.dedent(
-                """
-            CREATE VIRTUAL TABLE [{table}_fts] USING {fts_version} (
-                {columns},{tokenize}
-                content=[{table}]
-            )
-        """
-            )
-            .strip()
-            .format(
-                table=self.name,
-                columns=", ".join("[{}]".format(c) for c in columns),
-                fts_version=fts_version,
-                tokenize="\n    tokenize='{}',".format(tokenize) if tokenize else "",
-            )
-        )
-        should_recreate = False
-        if replace and self.db["{}_fts".format(self.name)].exists():
-            # Does the table need to be recreated?
-            fts_schema = self.db["{}_fts".format(self.name)].schema
-            if fts_schema != create_fts_sql:
-                should_recreate = True
-            expected_triggers = {self.name + suffix for suffix in ("_ai", "_ad", "_au")}
-            existing_triggers = {t.name for t in self.triggers}
-            has_triggers = existing_triggers.issuperset(expected_triggers)
-            if has_triggers != create_triggers:
-                should_recreate = True
-            if not should_recreate:
-                # Table with correct configuration already exists
-                return self
+        columns = tuple(columns)
+        fts = f"{self.name}_fts"
+        fields = _cols_sql(columns)
+        tokenizer = f"\n    tokenize={self.db.quote(tokenize)}," if tokenize else ""
+        create = f"CREATE VIRTUAL TABLE [{fts}] USING {fts_version} (\n    {fields},{tokenizer}\n    content=[{self.name}]\n)"
+        ai, ad, au = (f"{self.name}_{suffix}" for suffix in ("ai", "ad", "au"))
+        if replace and self.detect_fts() == fts:
+            names = {ai, ad, au}
+            active = names & self.triggers_dict.keys()
+            if self.db[fts].schema == create and active == (names if create_triggers else set()): return self
+            self._drop_fts(fts)
 
-        if should_recreate:
-            self.disable_fts()
-
-        self.db.executescript(create_fts_sql)
+        self.db.execute(create)
         self.populate_fts(columns)
-
         if create_triggers:
-            old_cols = ", ".join("old.[{}]".format(c) for c in columns)
-            new_cols = ", ".join("new.[{}]".format(c) for c in columns)
-            triggers = (
-                textwrap.dedent(
-                    """
-                CREATE TRIGGER [{table}_ai] AFTER INSERT ON [{table}] BEGIN
-                  INSERT INTO [{table}_fts] (rowid, {columns}) VALUES (new.rowid, {new_cols});
-                END;
-                CREATE TRIGGER [{table}_ad] AFTER DELETE ON [{table}] BEGIN
-                  INSERT INTO [{table}_fts] ([{table}_fts], rowid, {columns}) VALUES('delete', old.rowid, {old_cols});
-                END;
-                CREATE TRIGGER [{table}_au] AFTER UPDATE ON [{table}] BEGIN
-                  INSERT INTO [{table}_fts] ([{table}_fts], rowid, {columns}) VALUES('delete', old.rowid, {old_cols});
-                  INSERT INTO [{table}_fts] (rowid, {columns}) VALUES (new.rowid, {new_cols});
-                END;
-            """
-                )
-                .strip()
-                .format(
-                    table=self.name,
-                    columns=", ".join("[{}]".format(c) for c in columns),
-                    old_cols=old_cols,
-                    new_cols=new_cols,
-                )
-            )
-            self.db.executescript(triggers)
+            insert = f"INSERT INTO [{fts}] (rowid, {fields}) VALUES (new.rowid, {_cols_sql(columns, 'new.')});"
+            delete = f"INSERT INTO [{fts}] ([{fts}], rowid, {fields}) VALUES ('delete', old.rowid, {_cols_sql(columns, 'old.')});"
+            for name,event,body in ((ai,"INSERT",insert), (ad,"DELETE",delete), (au,"UPDATE",f"{delete} {insert}")):
+                self.db.execute(f"CREATE TRIGGER [{name}] AFTER {event} ON [{self.name}] BEGIN {body} END")
         return self
 
     def populate_fts(self, columns: Iterable[str]) -> "Table":
@@ -1898,44 +1859,20 @@ class Table(Queryable):
 
         :param columns: Columns to populate the data for
         """
-        sql = (
-            textwrap.dedent(
-                """
-            INSERT INTO [{table}_fts] (rowid, {columns})
-                SELECT rowid, {columns} FROM [{table}];
-        """
-            )
-            .strip()
-            .format(
-                table=self.name, columns=", ".join("[{}]".format(c) for c in columns)
-            )
-        )
-        self.db.executescript(sql)
+        fields = _cols_sql(columns)
+        self.db.execute(f"INSERT INTO [{self.name}_fts] (rowid, {fields}) SELECT rowid, {fields} FROM [{self.name}]")
         return self
 
     def disable_fts(self) -> "Table":
         "Remove any full-text search index and related triggers configured for this table."
-        fts_table = self.detect_fts()
-        if fts_table:
-            self.db[fts_table].drop()
-        # Now delete the triggers that related to that table
-        sql = (
-            textwrap.dedent(
-                """
-            SELECT name FROM sqlite_master
-                WHERE type = 'trigger'
-                AND sql LIKE '% INSERT INTO [{}]%'
-        """
-            )
-            .strip()
-            .format(fts_table)
-        )
-        trigger_names = []
-        for row in self.db.execute(sql).fetchall():
-            trigger_names.append(row[0])
-        for trigger_name in trigger_names:
-            self.db.execute("DROP TRIGGER IF EXISTS [{}]".format(trigger_name))
+        if fts := self.detect_fts(): self._drop_fts(fts)
         return self
+
+    def _drop_fts(self, fts):
+        self.db[fts].drop()
+        target = f" insert into [{fts}]".lower()
+        for trigger in self.db.triggers:
+            if target in trigger.sql.lower(): self.db.execute(f"DROP TRIGGER IF EXISTS [{trigger.name}]")
 
     def rebuild_fts(self):
         "Run the ``rebuild`` operation against the associated full-text search index table."
@@ -1952,30 +1889,12 @@ class Table(Queryable):
 
     def detect_fts(self) -> Optional[str]:
         "Detect if table has a corresponding FTS virtual table and return it"
-        sql = textwrap.dedent(
-            """
-            SELECT name FROM sqlite_master
-                WHERE rootpage = 0
-                AND (
-                    sql LIKE :like
-                    OR sql LIKE :like2
-                    OR (
-                        tbl_name = :table
-                        AND sql LIKE '%VIRTUAL TABLE%USING FTS%'
-                    )
-                )
-        """
-        ).strip()
-        args = {
-            "like": "%VIRTUAL TABLE%USING FTS%content=[{}]%".format(self.name),
-            "like2": '%VIRTUAL TABLE%USING FTS%content="{}"%'.format(self.name),
-            "table": self.name,
-        }
-        rows = self.db.execute(sql, args).fetchall()
-        if len(rows) == 0:
-            return None
-        else:
-            return rows[0][0]
+        sql = """SELECT name FROM sqlite_master
+                 WHERE rootpage = 0 AND sql LIKE '%VIRTUAL TABLE%USING FTS%'
+                 AND (tbl_name = ? OR instr(lower(sql), lower(?)) OR instr(lower(sql), lower(?)))
+                 ORDER BY name = ? DESC LIMIT 1"""
+        row = self.db.execute(sql, (self.name, f'content=[{self.name}]', f'content="{self.name}"', f'{self.name}_fts')).fetchone()
+        return row[0] if row else None
 
     def optimize(self) -> "Table":
         "Run the ``optimize`` operation against the associated full-text search index table."
@@ -2010,13 +1929,9 @@ class Table(Queryable):
         """
         # Pick names for table and rank column that don't clash
         original = "original_" if self.name == "original" else "original"
-        columns_sql = "*"
-        columns_with_prefix_sql = "[{}].*".format(original)
-        if columns:
-            columns_sql = ",\n        ".join("[{}]".format(c) for c in columns)
-            columns_with_prefix_sql = ",\n    ".join(
-                "[{}].[{}]".format(original, c) for c in columns
-            )
+        columns = tuple(columns or ())
+        columns_sql = _cols_sql(columns) if columns else "*"
+        columns_with_prefix_sql = _cols_sql(columns, f"[{original}].") if columns else f"[{original}].*"
         fts_table = self.detect_fts()
         assert fts_table, "Full-text search is not configured for table '{}'".format(
             self.name
@@ -2194,6 +2109,7 @@ class Table(Queryable):
         extracts = resolve_extracts(extracts)
         pks = listify(pk)
         upsert_scope = tuple(upsert_scope)
+        hash_id_columns = _hash_columns(hash_id_columns)
         if any(k in conversions or k in extracts for k in upsert_scope):
             raise ValueError("Cannot transform upsert scope columns")
 
@@ -2229,6 +2145,8 @@ class Table(Queryable):
         conversions, replace, ignore, upsert_scope=(), *, schema_rows=None, # Full batch for inferring new column types with alter=True
     ) -> List[Dict]:
         """Write one batch and return the rows from its INSERT and UPDATE statements."""
+        upsert_scope = tuple(upsert_scope)
+        hash_id_columns = _hash_columns(hash_id_columns)
         def write(batch):
             queries = self.build_insert_queries_and_params(extracts, batch, all_columns, hash_id, hash_id_columns,
                                                           upsert, pk, conversions, replace, ignore, upsert_scope)
@@ -2306,7 +2224,7 @@ class Table(Queryable):
     def _insert_all(self, records, truncate, analyze, upsert, upsert_scope, batch_size, columns,
                     alter, conversions, ignore, replace, **schema):
         pk, hash_id, hash_id_columns = schema["pk"], schema["hash_id"], schema["hash_id_columns"]
-        if isinstance(hash_id_columns, Iterator): hash_id_columns = schema["hash_id_columns"] = tuple(hash_id_columns)
+        hash_id_columns = schema["hash_id_columns"] = _hash_columns(hash_id_columns)
 
         if hash_id_columns and hash_id is None: hash_id = "id"
         assert not (hash_id and pk), "Use either pk= or hash_id="
@@ -2320,6 +2238,7 @@ class Table(Queryable):
         if first is None:
             self.result = []
             return self
+        upsert_scope = tuple(upsert_scope)
         if upsert_scope:
             if not upsert or truncate or replace or ignore:
                 raise ValueError("upsert_scope requires upsert=True without truncate, replace or ignore")
@@ -2352,7 +2271,7 @@ class Table(Queryable):
                 self.last_pk = row.get(pk, self.last_rowid) if isinstance(pk, str) else tuple(row[k] for k in pk)
         if analyze: self.analyze()
         # Keep the final RETURNING row for each key. SQLite omits implicit rowids from RETURNING *.
-        if len(rows) > 1 and (keys := [col.name for col in self.columns if col.is_pk]):
+        if len(rows) > 1 and (keys := _pk_names(self.columns)):
             latest = {}
             for row in reversed(rows): latest.setdefault(tuple(row[k] for k in keys), row)
             rows = list(reversed(latest.values()))
