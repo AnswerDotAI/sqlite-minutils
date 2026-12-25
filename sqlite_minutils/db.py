@@ -15,7 +15,6 @@ from operator import itemgetter
 from collections.abc import Mapping
 import contextlib, datetime, decimal, inspect, itertools, json, os, pathlib, re, secrets, textwrap
 from typing import ( cast, Any, Callable, Dict, Generator, Iterable, Union, Optional, List, Tuple)
-from functools import cache
 import uuid
 from fastcore.utils import listify
 from fastcore.meta import delegates
@@ -211,7 +210,7 @@ def _pk_names(columns): return [c.name for c in _pk_columns(columns)]
 def _hash_columns(columns): return tuple(columns) if columns is not None else None
 
 def _nullability(spec):
-    "Map required column names to flags. Cached table options store mappings as tuples of pairs."
+    "Map required column names to flags."
     if isinstance(spec, Mapping): spec = spec.items()
     pairs = ((col, True) if isinstance(col, str) else col for col in listify(spec))
     return {name: enabled is not False for name,enabled in pairs}
@@ -305,6 +304,7 @@ class Database:
         self._tracer = tracer
         self._set_recursive_triggers(recursive_triggers)
         self._registered_functions: set = set()
+        self._tables = {}
         self.use_counts_table = use_counts_table
         self.strict = strict
 
@@ -493,34 +493,21 @@ class Database:
 
     def __hash__(self): return hash(self.conn)
 
-    def convert_lists_to_tuples(function):
-        """functool module cache decorator doesn't work with lists, sets, or dicts, so this decorator converts them to tuples before calling the function, and then converts any lists in the result back to tuples."""
-        def wrapper(*args, **kwargs):
-            def to_hashable(v):
-                if isinstance(v, (list,set)): return tuple(v)
-                if isinstance(v, dict): return tuple(v.items())
-                return v
-            args = tuple(to_hashable(arg) for arg in args)
-            kwargs = {k:to_hashable(v) for k,v in kwargs.items()}
-            result = function(*args, **kwargs)
-            return tuple(result) if isinstance(result, list) else result
-        return wrapper
-
-    @convert_lists_to_tuples
-    @cache
     def table(self, table_name: str, **kwargs) -> Union["Table", "View"]:
         """
-        Return a table object, optionally configured with default options.
+        Return the same table or view as `db[table_name]`. With options, return a fresh handle with its own defaults and write results.
 
         See :ref:`reference_db_table` for option details.
 
         :param table_name: Name of the table
         """
-        if table_name in self.view_names():
-            return self.view_cls(self, table_name, **kwargs)
+        if not kwargs and table_name in self._tables: return self._tables[table_name]
+        if table_name in self.view_names(): table = self.view_cls(self, table_name, **kwargs)
         else:
-            kwargs.setdefault("strict", self.strict)
-            return self.table_cls(self, table_name, **kwargs)
+            options = {k:v.copy() if isinstance(v, (list,set,dict)) else v for k,v in kwargs.items()}
+            options.setdefault("strict", self.strict)
+            table = self.table_cls(self, table_name, **options)
+        return table if kwargs else self._tables.setdefault(table_name, table)
 
     def quote(self, value: str) -> str:
         """
@@ -2049,7 +2036,6 @@ class Table(Queryable):
         conversions, replace, ignore, upsert_scope=(),
     ):
         """Build (SQL, parameters) pairs for a batch, resolving extracted values to lookup table keys."""
-        if isinstance(conversions, tuple): conversions = dict(conversions)  # Cached table defaults
         extracts = resolve_extracts(extracts)
         pks = listify(pk)
         upsert_scope = tuple(upsert_scope)
@@ -2482,14 +2468,9 @@ def jsonify_if_needed(value):
 def resolve_extracts(
     extracts: Optional[Union[Dict[str, str], List[str], Tuple[str], Tuple[Tuple[str]]]]
 ) -> dict:
-    if extracts is None:
-        extracts = {}
-    if isinstance(extracts, (list, tuple)) and len(extracts) and any(isinstance(x, (list, tuple)) for x in extracts): 
-        # Handles nested lists/tuples
-        extracts = dict(extracts)
-    if isinstance(extracts, (list, tuple)):
-        extracts = {item: item for item in extracts}
-    return extracts
+    if extracts is None: return {}
+    if not isinstance(extracts, (list,tuple,set)): return extracts
+    return dict((item, item) if isinstance(item, str) else item for item in extracts)
 
 
 def validate_column_names(columns):

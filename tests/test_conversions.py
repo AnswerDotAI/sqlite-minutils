@@ -36,6 +36,11 @@ def test_update_conversion(fresh_db):
 
 
 def test_table_constructor_conversion(fresh_db):
-    table = fresh_db.table("table", conversions={"bar": "upper(?)"})
+    conversions = {"bar": "upper(?)"}
+    table = fresh_db.table("table", conversions=conversions)
+    other = fresh_db.table("table", conversions=conversions)
+    conversions.clear()
     table.insert({"bar": "baz"})
-    assert [{"bar": "BAZ"}] == list(table.rows)
+    assert list(table.rows) == [{"bar": "BAZ"}]
+    assert other.result == []
+    assert fresh_db["table"] is fresh_db.table("table")
