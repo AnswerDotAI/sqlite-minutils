@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 4.0.7
+
+### Bug Fixes
+
+- Preserve triggers, compound key order and scoped writes ([#52](https://github.com/AnswerDotAI/sqlite-minutils/pull/52)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 4.0.6
 
 ### New Features
