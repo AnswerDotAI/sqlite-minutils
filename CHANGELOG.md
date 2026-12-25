@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 4.0.8
+
+### Bug Fixes
+
+- Preserve nullable keys and avoid unnecessary table rebuilds ([#53](https://github.com/AnswerDotAI/sqlite-minutils/pull/53)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 4.0.7
 
 ### Bug Fixes
