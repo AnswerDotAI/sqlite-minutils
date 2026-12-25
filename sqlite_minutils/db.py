@@ -1466,23 +1466,18 @@ class Table(Queryable):
         if defaults: new_defaults.update({renamed(k): v for k, v in defaults.items()})
         if column_order: column_order = list(map(renamed, column_order))
 
-        old_cols = [c.name for c in kept]
-        new_cols = list(map(renamed, old_cols))
-        if "rowid" not in new_cols:
-            new_cols.insert(0, "rowid")
-            old_cols.insert(0, "rowid")
-        sources = _cols_sql(old_cols)
+        projection = [(renamed(c.name), f"[{c.name}]") for c in kept]
+        if not any(name == "rowid" for name, _ in projection): projection.insert(0, ("rowid", "[rowid]"))
         if lookup_id:
-            col, expr = lookup_id
-            new_types[col] = int
-            new_cols.append(col)
-            sources += ", " + expr
+            new_types[lookup_id[0]] = int
+            projection.append(lookup_id)
+        new_cols, sources = zip(*projection)
         tmp = f"{self.name}_new_{tmp_suffix or os.urandom(6).hex()}"
         create = self.db.create_table_sql(tmp, new_types, pk=pk, not_null=required, defaults=new_defaults,
                                           foreign_keys=foreign_keys, column_order=column_order, strict=self.strict)
         sqls = [
             create,
-            f"INSERT INTO [{tmp}] ({_cols_sql(new_cols)})\n   SELECT {sources} FROM [{self.name}];",
+            f"INSERT INTO [{tmp}] ({_cols_sql(new_cols)})\n   SELECT {', '.join(sources)} FROM [{self.name}];",
             f"ALTER TABLE [{self.name}] RENAME TO [{keep_table}];" if keep_table else f"DROP TABLE [{self.name}];",
             f"ALTER TABLE [{tmp}] RENAME TO [{self.name}];",
         ]
