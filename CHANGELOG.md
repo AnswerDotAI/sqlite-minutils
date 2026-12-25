@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 4.0.5
+
+### Bug Fixes
+
+- Preserve SQLite defaults in mixed batches and generated keys during schema changes ([#50](https://github.com/AnswerDotAI/sqlite-minutils/pull/50)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 4.0.4
 
 ### Bug Fixes
