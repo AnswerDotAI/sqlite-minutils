@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 4.0.9
+
+### Breaking Changes
+
+- Keep table handles local to each database ([#54](https://github.com/AnswerDotAI/sqlite-minutils/pull/54)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 4.0.8
 
 ### Bug Fixes
