@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 4.0.6
+
+### New Features
+
+- Share SQLite operations across drivers ([#51](https://github.com/AnswerDotAI/sqlite-minutils/pull/51)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 4.0.5
 
 ### Bug Fixes
