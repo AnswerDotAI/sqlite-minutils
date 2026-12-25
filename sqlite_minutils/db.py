@@ -11,12 +11,14 @@ __all__ = ['Database', 'Queryable', 'Table', 'View']
 from .utils import ( chunks, hash_record, sqlite3, OperationalError, suggest_column_types, types_for_column_types, column_affinity, find_spatialite,)
 import binascii
 from collections import namedtuple
+from operator import itemgetter
 from collections.abc import Mapping
 import contextlib, datetime, decimal, inspect, itertools, json, os, pathlib, re, secrets, textwrap
 from typing import ( cast, Any, Callable, Dict, Generator, Iterable, Union, Optional, List, Tuple,Iterator)
 from functools import cache
 import uuid
 from fastcore.utils import listify
+from fastcore.meta import delegates
 
 try: from sqlite_dump import iterdump
 except ImportError: iterdump = None
@@ -118,7 +120,7 @@ ForeignKeyIndicator = Union[
     Tuple[str, str, str, str],
 ]
 
-ForeignKeysType = Union[Iterable[ForeignKeyIndicator], List[ForeignKeyIndicator]]
+ForeignKeysType = Iterable[ForeignKeyIndicator]
 
 class Default: pass
 
@@ -203,6 +205,13 @@ def __conn_exit__(self, exc_type, exc_value, traceback):
     if not exc_type: self.commit()
 
 def _cols_sql(columns): return ", ".join(f"[{col}]" for col in columns)
+
+def _with_primary_key(fields, pk, hash_id, hash_id_columns):
+    if hash_id_columns and hash_id is None: hash_id = "id"
+    if hash_id: return {hash_id: str, **fields}, hash_id
+    if isinstance(pk, (tuple, list)) and len(pk) == 1: pk = pk[0]
+    if isinstance(pk, str) and pk not in fields: fields = {pk: int, **fields}
+    return fields, pk
 
 class Database:
     """
@@ -714,52 +723,18 @@ class Database:
             or a tuple of (column, other_table, other_column), or a tuple of
             (table, column, other_table, other_column)
         """
-        table = cast(Table, self[name])
-        if all(isinstance(fk, ForeignKey) for fk in foreign_keys):
-            return cast(List[ForeignKey], foreign_keys)
-        if all(isinstance(fk, str) for fk in foreign_keys):
-            # It's a list of columns
-            fks = []
-            for column in foreign_keys:
-                column = cast(str, column)
-                other_table = table.guess_foreign_table(column)
-                other_column = table.guess_foreign_column(other_table)
-                fks.append(ForeignKey(name, column, other_table, other_column))
-            return fks
-        assert all(
-            isinstance(fk, (tuple, list)) for fk in foreign_keys
-        ), "foreign_keys= should be a list of tuples"
         fks = []
-        for tuple_or_list in foreign_keys:
-            if len(tuple_or_list) == 4:
-                assert (
-                    tuple_or_list[0] == name
-                ), "First item in {} should have been {}".format(tuple_or_list, name)
-            assert len(tuple_or_list) in (
-                2,
-                3,
-                4,
-            ), "foreign_keys= should be a list of tuple pairs or triples"
-            if len(tuple_or_list) in (3, 4):
-                if len(tuple_or_list) == 4:
-                    tuple_or_list = cast(Tuple[str, str, str], tuple_or_list[1:])
-                else:
-                    tuple_or_list = cast(Tuple[str, str, str], tuple_or_list)
-                fks.append(
-                    ForeignKey(
-                        name, tuple_or_list[0], tuple_or_list[1], tuple_or_list[2]
-                    )
-                )
-            else:
-                # Guess the primary key
-                fks.append(
-                    ForeignKey(
-                        name,
-                        tuple_or_list[0],
-                        tuple_or_list[1],
-                        table.guess_foreign_column(tuple_or_list[1]),
-                    )
-                )
+        for fk in foreign_keys:
+            if isinstance(fk, ForeignKey):
+                fks.append(fk)
+                continue
+            if isinstance(fk, str): fk = (fk, self[name].guess_foreign_table(fk))
+            assert isinstance(fk, (tuple, list)) and len(fk) in (2, 3, 4), "Expected a foreign key pair, triple or 4-tuple"
+            if len(fk) == 4:
+                assert fk[0] == name, f"First item in {fk} should have been {name}"
+                fk = fk[1:]
+            if len(fk) == 2: fk = (*fk, self[name].guess_foreign_column(fk[1]))
+            fks.append(ForeignKey(name, *fk))
         return fks
 
     def create_table_sql(
@@ -778,32 +753,28 @@ class Database:
         strict: bool = False, # Apply STRICT mode when supported
     ) -> str:
         """Return the CREATE TABLE statement. For extracted columns, create any missing lookup tables first."""
-        if hash_id_columns and hash_id is None: hash_id = "id"
-        keys = self.resolve_foreign_keys(name, list(foreign_keys or ()))
+        keys = self.resolve_foreign_keys(name, foreign_keys or ())
         references = {fk.column: fk for fk in keys}
-        for col, other in resolve_extracts(extracts).items():
+        extracts = resolve_extracts(extracts)
+        fields = dict.fromkeys(col for col in column_order or () if col in columns or col in extracts)
+        fields.update(columns)
+        for col, other in extracts.items():
             assert not isinstance(col, tuple)
-            if not self[other].exists(): self.create_table(other, {"id": int, "value": str}, pk="id")
-            columns[col] = int
+            self.create_table(other, {"id": int, "value": str}, pk="id", ignore=True)
+            fields[col] = int
             references[col] = ForeignKey(name, col, other, "id")
 
         not_null, defaults = set(not_null or ()), dict(defaults or {})
-        assert columns, "Tables must have at least one column"
-        assert not_null <= columns.keys(), f"not_null set {not_null} includes items not in columns {set(columns)}"
-        assert defaults.keys() <= columns.keys(), f"defaults set {set(defaults)} includes items not in columns {set(columns)}"
-        validate_column_names(columns)
+        assert fields, "Tables must have at least one column"
+        fields, pk = _with_primary_key(fields, pk, hash_id, hash_id_columns)
+
+        validate_column_names(fields)
+        assert not_null <= fields.keys(), f"not_null set {not_null} includes items not in columns {set(fields)}"
+        assert defaults.keys() <= fields.keys(), f"defaults set {set(defaults)} includes items not in columns {set(fields)}"
         for fk in keys:
-            if fk.other_table == name and fk.other_column in columns: continue
+            if fk.other_table == name and fk.other_column in fields: continue
             if fk.other_column != "rowid" and fk.other_column not in self[fk.other_table].columns_dict:
                 raise AlterError(f"No such column: {fk.other_table}.{fk.other_column}")
-
-        fields = {col: columns[col] for col in column_order or () if col in columns}
-        fields.update(columns)
-        if hash_id:
-            pk = hash_id
-            fields = {hash_id: str, **fields}
-        if isinstance(pk, (tuple, list)) and len(pk) == 1: pk = pk[0]
-        if isinstance(pk, str) and pk not in fields: fields = {pk: int, **fields}
 
         definitions = []
         for col, typ in fields.items():
@@ -840,18 +811,19 @@ class Database:
     ) -> "Table":
         """Create a table with the given schema and return its `Table` object."""
         table = cast(Table, self[name])
-        if table.exists():
+        if (ignore or replace or transform) and table.exists():
             if ignore and not transform: return table
             if replace: table.drop()
             elif transform:
+                columns, pk = _with_primary_key(columns, pk, hash_id, hash_id_columns)
                 current = table.columns
                 existing = {c.name: column_affinity(c.type) for c in current}
-                pks = listify(pk)
-                if not isinstance(not_null, dict): not_null = set(not_null or ())
+                required = {c.name for c in current if c.notnull}
+                if not isinstance(not_null, dict): not_null = dict.fromkeys(not_null or (), True)
                 if (columns != existing
                     or (column_order and list(existing)[:len(column_order)] != list(column_order))
-                    or (pks and table.pks != pks)
-                    or {c.name for c in current if c.notnull} != set(not_null)
+                    or (pk and table.pks != listify(pk))
+                    or any((name in required) != (enabled is not False) for name,enabled in not_null.items())
                     or (defaults and defaults != table.default_values)):
                     order = [*(column_order or ()), *existing]
                     sqls = table._rebuild_sql(current, columns, pk=pk, not_null=not_null, defaults=defaults, column_order=order)
@@ -922,59 +894,23 @@ class Database:
         return candidates
 
     def add_foreign_keys(self, foreign_keys: Iterable[Tuple[str, str, str, str]]):
-        """
-        See :ref:`python_api_add_foreign_keys`.
+        """Add missing `(table, column, other_table, other_column)` constraints. See :ref:`python_api_add_foreign_keys`."""
+        by_table = {}
+        for key in foreign_keys:
+            assert isinstance(key, (list, tuple)) and len(key) == 4, "Expected (table, column, other_table, other_column)"
+            name, column, other, target = key
+            table = self[name]
+            if not table.exists(): raise AlterError(f"No such table: {name}")
+            if not isinstance(table, Table): raise AlterError(f"Must be a table, not a view: {name}")
+            if column not in table.columns_dict: raise AlterError(f"No such column: {column} in {name}")
+            if not self[other].exists(): raise AlterError(f"No such other_table: {other}")
+            if target != "rowid" and target not in self[other].columns_dict:
+                raise AlterError(f"No such other_column: {target} in {other}")
+            fk = ForeignKey(*key)
+            if fk not in table.foreign_keys: by_table.setdefault(table, []).append(fk)
 
-        :param foreign_keys: A list of  ``(table, column, other_table, other_column)``
-          tuples
-        """
-        # foreign_keys is a list of explicit 4-tuples
-        assert all(
-            len(fk) == 4 and isinstance(fk, (list, tuple)) for fk in foreign_keys
-        ), "foreign_keys must be a list of 4-tuples, (table, column, other_table, other_column)"
-
-        foreign_keys_to_create = []
-
-        # Verify that all tables and columns exist
-        for table, column, other_table, other_column in foreign_keys:
-            if not self[table].exists():
-                raise AlterError("No such table: {}".format(table))
-            table_obj = self[table]
-            if not isinstance(table_obj, Table):
-                raise AlterError("Must be a table, not a view: {}".format(table))
-            table_obj = cast(Table, table_obj)
-            if column not in table_obj.columns_dict:
-                raise AlterError("No such column: {} in {}".format(column, table))
-            if not self[other_table].exists():
-                raise AlterError("No such other_table: {}".format(other_table))
-            if (
-                other_column != "rowid"
-                and other_column not in self[other_table].columns_dict
-            ):
-                raise AlterError(
-                    "No such other_column: {} in {}".format(other_column, other_table)
-                )
-            # We will silently skip foreign keys that exist already
-            if not any(
-                fk
-                for fk in table_obj.foreign_keys
-                if fk.column == column
-                and fk.other_table == other_table
-                and fk.other_column == other_column
-            ):
-                foreign_keys_to_create.append(
-                    (table, column, other_table, other_column)
-                )
-
-        # Group them by table
-        by_table: Dict[str, List] = {}
-        for fk in foreign_keys_to_create:
-            by_table.setdefault(fk[0], []).append(fk)
-
-        for table, fks in by_table.items():
-            cast(Table, self[table]).transform(add_foreign_keys=fks)
-
-        self.vacuum()
+        # Validate the whole batch before rebuilding any table.
+        for table, keys in by_table.items(): table.transform(add_foreign_keys=keys)
 
     def index_foreign_keys(self):
         "Create indexes for every foreign key column on every table in the database."
@@ -1153,25 +1089,13 @@ class Queryable:
         :param limit: Integer number of rows to limit to
         :param offset: Integer for SQL offset
         """
-        column_names = [column.name for column in self.columns]
-        pks = [column.name for column in self.columns if column.is_pk]
+        pks = [c.name for c in self.columns if c.is_pk]
         if not pks:
-            #column_names.insert(0, "rowid")
             select = f'rowid,{select}'
-            pks = ["rowid"]
-        #select = ",".join("[{}]".format(column_name) for column_name in column_names)
-        for row in self.rows_where(
-            select=select,
-            where=where,
-            where_args=where_args,
-            order_by=order_by,
-            limit=limit,
-            offset=offset,
-        ):
-            row_pk = tuple(row[pk] for pk in pks)
-            if len(row_pk) == 1:
-                row_pk = row_pk[0]
-            yield row_pk, row
+            pks = ['rowid']
+        key = itemgetter(*pks)
+        for row in self.rows_where(where, where_args, order_by, select=select, limit=limit, offset=offset):
+            yield key(row), row
 
     @property
     def columns(self) -> List["Column"]:
@@ -1258,7 +1182,7 @@ class Table(Queryable):
             defaults=defaults,
             batch_size=batch_size,
             hash_id=hash_id,
-            hash_id_columns=hash_id_columns,
+            hash_id_columns=tuple(hash_id_columns) if hash_id_columns is not None else None,
             alter=alter,
             ignore=ignore,
             replace=replace,
@@ -1421,61 +1345,10 @@ class Table(Queryable):
         table_options = [bit.strip() for bit in table_suffix.split(",")]
         return "STRICT" in table_options
 
-    def create(
-        self,
-        columns: Dict[str, Any],
-        pk: Optional[Any] = None,
-        foreign_keys: Optional[ForeignKeysType] = None,
-        column_order: Optional[List[str]] = None,
-        not_null: Optional[Iterable[str]] = None,
-        defaults: Optional[Dict[str, Any]] = None,
-        hash_id: Optional[str] = None,
-        hash_id_columns: Optional[Iterable[str]] = None,
-        extracts: Optional[Union[Dict[str, str], List[str]]] = None,
-        if_not_exists: bool = False,
-        replace: bool = False,
-        ignore: bool = False,
-        transform: bool = False,
-        strict: bool = False,
-    ) -> "Table":
-        """
-        Create a table with the specified columns.
-
-        See :ref:`python_api_explicit_create` for full details.
-
-        :param columns: Dictionary mapping column names to their types, for example ``{"name": str, "age": int}``
-        :param pk: String name of column to use as a primary key, or a tuple of strings for a compound primary key covering multiple columns
-        :param foreign_keys: List of foreign key definitions for this table
-        :param column_order: List specifying which columns should come first
-        :param not_null: List of columns that should be created as ``NOT NULL``
-        :param defaults: Dictionary specifying default values for columns
-        :param hash_id: Name of column to be used as a primary key containing a hash of the other columns
-        :param hash_id_columns: List of columns to be used when calculating the hash ID for a row
-        :param extracts: List or dictionary of columns to be extracted during inserts, see :ref:`python_api_extracts`
-        :param if_not_exists: Use ``CREATE TABLE IF NOT EXISTS``
-        :param replace: Drop and replace table if it already exists
-        :param ignore: Silently do nothing if table already exists
-        :param transform: If table already exists transform it to fit the specified schema
-        :param strict: Apply STRICT mode to table
-        """
-        columns = {name: value for (name, value) in columns.items()}
-        self.db.create_table(
-            self.name,
-            columns,
-            pk=pk,
-            foreign_keys=foreign_keys,
-            column_order=column_order,
-            not_null=not_null,
-            defaults=defaults,
-            hash_id=hash_id,
-            hash_id_columns=hash_id_columns,
-            extracts=extracts,
-            if_not_exists=if_not_exists,
-            replace=replace,
-            ignore=ignore,
-            transform=transform,
-            strict=strict,
-        )
+    @delegates(Database.create_table)
+    def create(self, columns: Dict[str, Any], *args, **kwargs) -> "Table":
+        """Create this table using `Database.create_table` and return it. See :ref:`python_api_explicit_create` and :ref:`python_api_extracts`."""
+        self.db.create_table(self.name, columns, *args, **kwargs)
         return self
 
     def duplicate(self, new_name: str) -> "Table":
@@ -1585,12 +1458,12 @@ class Table(Queryable):
             if drop_foreign_keys is not None: raise ValueError("Cannot specify both foreign_keys and drop_foreign_keys")
         else:
             removed = set(listify(drop_foreign_keys))
-            keys = [fk for fk in self.foreign_keys if fk.column not in removed]
+            keys = [fk for fk in self.foreign_keys if fk.column in target and fk.column not in removed]
             if add_foreign_keys: keys.extend(self.db.resolve_foreign_keys(self.name, add_foreign_keys))
             foreign_keys = [fk._replace(column=renamed(fk.column)) for fk in keys]
 
         kept = [c for c in columns if c.name in target]
-        drop = {c.name for c in columns if c.name not in target}
+        changed = {c.name for c in columns if c.name not in target or renamed(c.name) != c.name}
         new_types = {renamed(k): v for k,v in target.items()}
         if pk is DEFAULT: pk = [renamed(c.name) for c in columns if c.is_pk]
         required = {renamed(c.name) for c in kept if c.notnull}
@@ -1622,17 +1495,10 @@ class Table(Queryable):
             if index.origin == "pk": continue
             sql = "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?"
             index_sql = self.db.execute(sql, [index.name]).fetchone()[0]
-            assert index_sql is not None, (
-                f"Index '{index}' on table '{self.name}' does not have a CREATE INDEX statement. "
-                "You must manually drop this index prior to running this transformation and manually recreate the new index after running this transformation."
-            )
+            advice = "Drop the index before transforming the table and recreate it afterwards. No changes have been applied."
+            assert index_sql is not None, f"Index '{index.name}' on '{self.name}' has no CREATE INDEX statement. {advice}"
             for col in index.columns:
-                assert col not in rename and col not in drop, (
-                    f"Index '{index.name}' column '{col}' is not in updated table '{self.name}'. "
-                    f"You must manually drop this index prior to running this transformation "
-                    f"and manually recreate the new index after running this transformation. "
-                    f"The original index sql statement is: `{index_sql}`. No changes have been applied to this table."
-                )
+                assert col not in changed, f"Column '{col}' of '{index.name}' is renamed or dropped. {advice} Original SQL: `{index_sql}`."
             if keep_table: sqls.append(f"DROP INDEX IF EXISTS [{index.name}];")
             sqls.append(index_sql)
         return sqls
@@ -1684,15 +1550,7 @@ class Table(Queryable):
                     )
                 )
         else:
-            lookup_table.create(
-                {
-                    **{
-                        "id": int,
-                    },
-                    **lookup_columns_definition,
-                },
-                pk="id",
-            )
+            lookup_table.create({"id": int, **lookup_columns_definition}, pk="id")
         lookup_columns = [(rename.get(col) or col) for col in columns]
         lookup_table.create_index(lookup_columns, unique=True, if_not_exists=True)
         self.db.execute(
@@ -1724,26 +1582,14 @@ class Table(Queryable):
                 ),
             )
         )
-        # Figure out the right column order
+        # Put the lookup key in place of the first extracted column.
         column_order = []
         for c in self.columns:
-            if c.name in columns and magic_lookup_column not in column_order:
-                column_order.append(magic_lookup_column)
-            elif c.name == magic_lookup_column:
-                continue
-            else:
-                column_order.append(c.name)
-
-        # Drop the unnecessary columns and rename lookup column
-        self.transform(
-            drop=set(columns),
-            rename={magic_lookup_column: fk_column},
-            column_order=column_order,
-        )
-
-        # And add the foreign key constraint
-        self.add_foreign_key(fk_column, table, "id")
-        return self
+            if c.name in columns: break
+            column_order.append(c.name)
+        column_order.append(magic_lookup_column)
+        return self.transform(drop=columns, rename={magic_lookup_column: fk_column}, column_order=column_order,
+                              add_foreign_keys=[(magic_lookup_column, table, "id")])
 
     def create_index(
         self,
@@ -2359,11 +2205,7 @@ class Table(Queryable):
             if key in extracts: return self.db[extracts[key]].lookup({"value": val})
             return val
 
-        if upsert: conflict = ""
-        else: conflict = "OR REPLACE " if replace else "OR IGNORE " if ignore else ""
-        params = ", ".join(conversions.get(col, "?") for col in all_columns)
-        rows = ", ".join(f"({params})" for _ in chunk)
-        sql = f"INSERT {conflict}INTO [{self.name}] ({_cols_sql(all_columns)}) VALUES {rows}"
+        conflict = suffix = ""
         if upsert:
             for col in pks:
                 if col not in all_columns: raise KeyError(col)
@@ -2372,21 +2214,26 @@ class Table(Queryable):
             if updates and any(c.notnull and c.default_value is None and c.name not in all_columns for c in self.columns):
                 update = self._update_sql(updates, pks, conversions)
                 return [(update, [value(record, k) for k in updates + pks]) for record in chunk]
-            sql += f" ON CONFLICT ({_cols_sql(pks)}) DO "
-            if updates: sql += "UPDATE SET " + ", ".join(f"[{c}] = excluded.[{c}]" for c in updates)
-            else: sql += "NOTHING"
+            suffix = f" ON CONFLICT ({_cols_sql(pks)}) DO "
+            if updates: suffix += "UPDATE SET " + ", ".join(f"[{c}] = excluded.[{c}]" for c in updates)
+            else: suffix += "NOTHING"
+        else: conflict = "OR REPLACE " if replace else "OR IGNORE " if ignore else ""
+        if not all_columns: return [(f"INSERT {conflict}INTO [{self.name}] DEFAULT VALUES RETURNING *;", []) for _ in chunk]
+        params = ", ".join(conversions.get(col, "?") for col in all_columns)
+        rows = ", ".join([f"({params})"] * len(chunk))
+        sql = f"INSERT {conflict}INTO [{self.name}] ({_cols_sql(all_columns)}) VALUES {rows}{suffix}"
         return [(sql + " RETURNING *;", [value(record, col) for record in chunk for col in all_columns])]
 
     def insert_chunk(
         self, alter, extracts, chunk, all_columns, hash_id, hash_id_columns, upsert, pk,
-        conversions, replace, ignore,
+        conversions, replace, ignore, *, schema_rows=None, # Full batch for inferring new column types with alter=True
     ) -> List[Dict]:
         """Write one batch and return the rows from its INSERT and UPDATE statements."""
         def write(batch):
             queries = self.build_insert_queries_and_params(extracts, batch, all_columns, hash_id, hash_id_columns,
                                                           upsert, pk, conversions, replace, ignore)
             for sql, params in queries:
-                try: records.extend(self._write_returning(sql, params, batch, alter))
+                try: records.extend(self._write_returning(sql, params, schema_rows or chunk, alter))
                 except OperationalError as e:
                     # Later rows can have more columns than the first row used to size the batch.
                     if str(e) != "too many SQL variables" or len(queries) != 1 or len(batch) == 1: raise
@@ -2447,22 +2294,16 @@ class Table(Queryable):
         strict=DEFAULT,
     ) -> "Table":
         """Insert rows in batches, inferring a new table's columns from the first batch. See `insert` for the shared options.
+
+        Omit a field for its default, or pass `None` for NULL. Use a transaction for atomic batches: different fields mean separate statements.
         """
-        pk = self.value_or_default("pk", pk)
-        foreign_keys = self.value_or_default("foreign_keys", foreign_keys)
-        column_order = self.value_or_default("column_order", column_order)
-        not_null = self.value_or_default("not_null", not_null)
-        defaults = self.value_or_default("defaults", defaults)
-        batch_size = self.value_or_default("batch_size", batch_size)
-        hash_id = self.value_or_default("hash_id", hash_id)
-        hash_id_columns = self.value_or_default("hash_id_columns", hash_id_columns)
-        alter = self.value_or_default("alter", alter)
-        ignore = self.value_or_default("ignore", ignore)
-        replace = self.value_or_default("replace", replace)
-        extracts = self.value_or_default("extracts", extracts)
-        conversions = self.value_or_default("conversions", conversions) or {}
-        columns = self.value_or_default("columns", columns)
-        strict = self.value_or_default("strict", strict)
+        schema = {k: self.value_or_default(k, v) for k,v in locals().items() if k in self._defaults}
+        batch_size, columns = schema.pop("batch_size"), schema.pop("columns")
+        alter, conversions = schema.pop("alter"), schema.pop("conversions") or {}
+        ignore, replace = schema.pop("ignore"), schema.pop("replace")
+        pk, extracts = schema["pk"], schema["extracts"]
+        hash_id, hash_id_columns = schema["hash_id"], schema["hash_id_columns"]
+        if isinstance(hash_id_columns, Iterator): hash_id_columns = schema["hash_id_columns"] = tuple(hash_id_columns)
 
         if hash_id_columns and hash_id is None: hash_id = "id"
         assert not (hash_id and pk), "Use either pk= or hash_id="
@@ -2472,31 +2313,27 @@ class Table(Queryable):
 
         records = fix_square_braces(records)
         first = next(records, None)
-        if first is None: return self
-        assert len(first) <= SQLITE_MAX_VARS, f"Rows can have a maximum of {SQLITE_MAX_VARS} columns"
-        batch_size = max(1, min(batch_size, SQLITE_MAX_VARS // len(first)))
         self.last_rowid = self.last_pk = None
+        if first is None:
+            self.result = []
+            return self
+        assert len(first) <= SQLITE_MAX_VARS, f"Rows can have a maximum of {SQLITE_MAX_VARS} columns"
+        batch_size = max(1, min(batch_size, SQLITE_MAX_VARS // max(1, len(first))))
         exists = self.exists()
         if truncate and exists: self.db.execute(f"DELETE FROM [{self.name}];")
-        rows, processed, seen = [], 0, set()
+        rows, processed = [], 0
         for batch in chunks(itertools.chain([first], records), batch_size):
             chunk = list(batch)
             if not processed and not exists:
                 types = suggest_column_types(chunk)
                 types.update(columns or {})
-                self.create(types, pk, foreign_keys, column_order=column_order, not_null=not_null,
-                            defaults=defaults, hash_id=hash_id, hash_id_columns=hash_id_columns, extracts=extracts, strict=strict)
+                self.create(types, **schema)
             processed += len(chunk)
-            # An omitted upsert field must not overwrite the existing value with NULL.
-            if upsert: groups = itertools.groupby(chunk, key=frozenset)
-            else:
-                seen.update(key for row in chunk for key in row)
-                groups = [(seen, chunk)]
-            for fields, group in groups:
+            for fields, group in itertools.groupby(chunk, key=frozenset):
                 names = sorted(fields - {hash_id})
                 if hash_id: names.insert(0, hash_id)
                 rows.extend(self.insert_chunk(alter, extracts, list(group), names, hash_id, hash_id_columns,
-                                              upsert, pk, conversions, replace, ignore))
+                                              upsert, pk, conversions, replace, ignore, schema_rows=chunk))
 
         if processed == 1 and rows:
             if not upsert or (isinstance(pk, str) and not hash_id): self.last_rowid = self.db.get_last_rowid()
