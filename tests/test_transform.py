@@ -245,7 +245,7 @@ def test_transform_remove_a_not_null(fresh_db):
     )
 
 
-@pytest.mark.parametrize("not_null", [{"age"}, {"age": True}])
+@pytest.mark.parametrize("not_null", [{"age"}, ["age"], {"age": True}])
 def test_transform_add_not_null_with_rename(fresh_db, not_null):
     dogs = fresh_db["dogs"]
     dogs.insert({"id": 1, "name": "Cleo", "age": "5"}, pk="id")

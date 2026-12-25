@@ -72,6 +72,9 @@ def test_create_table_compound_primary_key(fresh_db):
         ")"
     ) == table.schema
     assert ["id1", "id2"] == table.pks
+    rows = [dict(id1="a", id2=None, value=v) for v in (1, 2)]
+    assert table.insert_all(rows).result == rows
+    assert table.insert_all(rows, ignore=True).result == rows
 
 
 @pytest.mark.parametrize("pk", ("id", ["id"], ("id",)))
@@ -127,6 +130,9 @@ def test_create_table_with_not_null(fresh_db):
     assert (
         "CREATE TABLE [players] (\n   [name] TEXT NOT NULL,\n   [score] INTEGER NOT NULL DEFAULT 3\n)"
     ) == table.schema
+    guests = fresh_db.table("guests", not_null={"name": True, "score": False})
+    guests.insert({"name": "Cleo", "score": None})
+    assert [col.name for col in guests.columns if col.notnull] == ["name"]
 
 
 @pytest.mark.parametrize(
@@ -475,25 +481,14 @@ def test_add_foreign_keys(fresh_db):
 
 
 def test_add_column_foreign_key(fresh_db):
-    fresh_db.create_table("dogs", {"name": str})
+    dogs = fresh_db.create_table("dogs", {"name": str})
     fresh_db.create_table("breeds", {"name": str})
-    fresh_db["dogs"].add_column("breed_id", fk="breeds")
-    assert fresh_db["dogs"].schema == (
-        'CREATE TABLE "dogs" (\n'
-        "   [name] TEXT,\n"
-        "   [breed_id] INTEGER REFERENCES [breeds]([rowid])\n"
-        ")"
-    )
-    # And again with an explicit primary key column
-    fresh_db.create_table("subbreeds", {"name": str, "primkey": str}, pk="primkey")
-    fresh_db["dogs"].add_column("subbreed_id", fk="subbreeds")
-    assert fresh_db["dogs"].schema == (
-        'CREATE TABLE "dogs" (\n'
-        "   [name] TEXT,\n"
-        "   [breed_id] INTEGER REFERENCES [breeds]([rowid]),\n"
-        "   [subbreed_id] TEXT REFERENCES [subbreeds]([primkey])\n"
-        ")"
-    )
+    fresh_db.create_table("subbreeds", {"primkey": str}, pk="primkey")
+    fresh_db.execute("CREATE TRIGGER protect BEFORE DELETE ON dogs BEGIN SELECT RAISE(IGNORE); END")
+    dogs.add_column("breed_id", fk="breeds").add_column("subbreed_id", fk="subbreeds")
+    assert "protect" in dogs.triggers_dict
+    assert dogs.columns_dict == dict(name=str, breed_id=int, subbreed_id=str)
+    assert set(dogs.foreign_keys) == {ForeignKey("dogs", "breed_id", "breeds", "rowid"), ForeignKey("dogs", "subbreed_id", "subbreeds", "primkey")}
 
 
 def test_add_foreign_key_guess_table(fresh_db):
@@ -1295,7 +1290,8 @@ def test_create_transform(fresh_db, cols, kwargs, expected_schema, should_transf
 
 
 def test_create_transform_add_defaults(fresh_db):
-    tasks = fresh_db["tasks"].insert({"id": 1, "name": None}, pk="id")
+    tasks = fresh_db.create_table("tasks", dict(id=int, name=str), pk="id", transform=True, not_null={"name": False})
+    tasks.insert({"id": 1, "name": None})
     tasks.create(dict(id=int, name=str, priority=int, status=str), pk="id", transform=True,
                  defaults=dict(name="New", priority=0, status="open"), not_null=["status"])
     assert tasks.get(1) == dict(id=1, name=None, priority=0, status="open")

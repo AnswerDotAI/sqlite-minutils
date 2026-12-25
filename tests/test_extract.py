@@ -19,8 +19,9 @@ def test_extract_single_column(fresh_db, table, fk_column):
             }
             for i in range(1, 1001)
         ),
-        pk="id",
+        pk="id", defaults={"species": "other"}, not_null=["species"],
     )
+    fresh_db.execute("CREATE TRIGGER protect BEFORE UPDATE ON tree BEGIN SELECT RAISE(ABORT, 'unexpected update'); END")
     fresh_db["tree"].extract("species", table=table, fk_column=fk_column)
     assert fresh_db["tree"].schema == (
         'CREATE TABLE "tree" (\n'

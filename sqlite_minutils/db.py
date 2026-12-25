@@ -210,6 +210,12 @@ def _pk_columns(columns): return sorted((c for c in columns if c.is_pk), key=lam
 def _pk_names(columns): return [c.name for c in _pk_columns(columns)]
 def _hash_columns(columns): return tuple(columns) if columns is not None else None
 
+def _nullability(spec):
+    "Map required column names to flags. Cached table options store mappings as tuples of pairs."
+    if isinstance(spec, Mapping): spec = spec.items()
+    pairs = ((col, True) if isinstance(col, str) else col for col in listify(spec))
+    return {name: enabled is not False for name,enabled in pairs}
+
 def _with_primary_key(fields, pk, hash_id, hash_id_columns):
     if hash_id_columns and hash_id is None: hash_id = "id"
     if hash_id: return {hash_id: str, **fields}, hash_id
@@ -759,6 +765,14 @@ class Database:
             fks.append(ForeignKey(name, *fk))
         return fks
 
+    def _column_sql(self, name, typ, *, pk=False, not_null=False, default=None, fk=None):
+        parts = [f"[{name}]", typ]
+        if pk: parts.append("PRIMARY KEY")
+        if not_null: parts.append("NOT NULL")
+        if default is not None: parts.append(f"DEFAULT {self.quote_default_value(default)}")
+        if fk: parts.append(f"REFERENCES [{fk.other_table}]([{fk.other_column}]){self._foreign_key_actions}")
+        return " ".join(parts)
+
     def create_table_sql(
         self,
         name: str,
@@ -766,7 +780,7 @@ class Database:
         pk: Optional[Any] = None, # Column name or sequence of names for a compound key
         foreign_keys: Optional[ForeignKeysType] = None, # Definitions accepted by resolve_foreign_keys
         column_order: Optional[List[str]] = None, # Columns to put first
-        not_null: Optional[Iterable[str]] = None, # Columns to mark NOT NULL
+        not_null: Optional[Iterable[str]] = None, # Required columns or a mapping of names to booleans
         defaults: Optional[Dict[str, Any]] = None, # Default values by column
         hash_id: Optional[str] = None, # Primary key column for a hash of the row
         hash_id_columns: Optional[Iterable[str]] = None, # Hash only these columns
@@ -786,7 +800,7 @@ class Database:
             fields[col] = int
             references[col] = ForeignKey(name, col, other, "id")
 
-        not_null, defaults = set(not_null or ()), dict(defaults or {})
+        not_null, defaults = {k for k,v in _nullability(not_null).items() if v}, dict(defaults or {})
         assert fields, "Tables must have at least one column"
         fields, pk = _with_primary_key(fields, pk, hash_id, hash_id_columns)
 
@@ -798,15 +812,8 @@ class Database:
             if fk.other_column != "rowid" and fk.other_column not in self[fk.other_table].columns_dict:
                 raise AlterError(f"No such column: {fk.other_table}.{fk.other_column}")
 
-        definitions = []
-        for col, typ in fields.items():
-            parts = [f"[{col}]", COLUMN_TYPE_MAPPING[typ]]
-            if col == pk: parts.append("PRIMARY KEY")
-            if col in not_null: parts.append("NOT NULL")
-            if defaults.get(col) is not None: parts.append(f"DEFAULT {self.quote_default_value(defaults[col])}")
-            if fk := references.get(col):
-                parts.append(f"REFERENCES [{fk.other_table}]([{fk.other_column}]){self._foreign_key_actions}")
-            definitions.append(" ".join(parts))
+        definitions = [self._column_sql(col, COLUMN_TYPE_MAPPING[typ], pk=col==pk, not_null=col in not_null,
+                                        default=defaults.get(col), fk=references.get(col)) for col,typ in fields.items()]
         if pk and not isinstance(pk, str): definitions.append(f"PRIMARY KEY ({_cols_sql(pk)})")
         body = ",\n   ".join(definitions)
         guard = "IF NOT EXISTS " if if_not_exists else ""
@@ -820,7 +827,7 @@ class Database:
         pk: Optional[Any] = None, # Column name or sequence of names for a compound key
         foreign_keys: Optional[ForeignKeysType] = None, # Definitions accepted by resolve_foreign_keys
         column_order: Optional[List[str]] = None, # Columns to put first
-        not_null: Optional[Iterable[str]] = None, # Columns to mark NOT NULL
+        not_null: Optional[Iterable[str]] = None, # Required columns or a mapping of names to booleans
         defaults: Optional[Dict[str, Any]] = None, # Default values by column
         hash_id: Optional[str] = None, # Primary key column for a hash of the row
         hash_id_columns: Optional[Iterable[str]] = None, # Hash only these columns
@@ -843,11 +850,11 @@ class Database:
                 target = {k: column_affinity(COLUMN_TYPE_MAPPING[t]) for k,t in columns.items()}
                 required = {c.name for c in current if c.notnull}
                 stored = {c.name: c.default_value for c in current}
-                if not isinstance(not_null, dict): not_null = dict.fromkeys(not_null or (), True)
+                not_null = _nullability(not_null)
                 if (target != existing
                     or (column_order and list(existing)[:len(column_order)] != list(column_order))
                     or (pk and _pk_names(current) != listify(pk))
-                    or any((k in required) != (v is not False) for k,v in not_null.items())
+                    or any((k in required) != v for k,v in not_null.items())
                     or any(not self._same_default(stored.get(k), v) for k,v in (defaults or {}).items())):
                     order = [*(column_order or ()), *existing]
                     sqls = table._rebuild_sql(current, columns, pk=pk, not_null=not_null, defaults=defaults, column_order=order)
@@ -1152,7 +1159,7 @@ class Table(Queryable):
     :param pk: Name of the primary key column, or tuple of columns
     :param foreign_keys: List of foreign key definitions
     :param column_order: List of column names in the order they should be in the table
-    :param not_null: List of columns that cannot be null
+    :param not_null: Required columns or a mapping of names to booleans
     :param defaults: Dictionary of column names and default values
     :param batch_size: Integer number of rows to insert at a time
     :param hash_id: If True, use a hash of the row values as the primary key
@@ -1397,7 +1404,7 @@ class Table(Queryable):
         :param rename: Columns to rename, for example ``{"headline": "title"}``
         :param drop: Columns to drop
         :param pk: New primary key for the table
-        :param not_null: Columns to set as ``NOT NULL``
+        :param not_null: Required columns or a mapping of names to booleans.
         :param defaults: Default values for columns
         :param drop_foreign_keys: Names of columns that should have their foreign key constraints removed
         :param add_foreign_keys: List of foreign keys to add to the table
@@ -1448,8 +1455,8 @@ class Table(Queryable):
                                  column_order=column_order, tmp_suffix=tmp_suffix, keep_table=keep_table)
 
     def _rebuild_sql(self, columns, target, *, pk, not_null, defaults, column_order, rename=None, tmp_suffix=None, keep_table=None,
-                     foreign_keys=None, add_foreign_keys=None, drop_foreign_keys=None):
-        "Copy only retained columns so SQLite supplies defaults for new ones."
+                     foreign_keys=None, add_foreign_keys=None, drop_foreign_keys=None, lookup_id=None):
+        "Copy retained columns and compute the optional lookup ID. SQLite supplies other new defaults."
         rename = rename or {}
         def renamed(name): return rename.get(name) or name
 
@@ -1466,28 +1473,29 @@ class Table(Queryable):
         changed = {c.name for c in columns if c.name not in target or renamed(c.name) != c.name}
         new_types = {renamed(k): v for k,v in target.items()}
         if pk is DEFAULT: pk = [renamed(c.name) for c in _pk_columns(columns)]
-        required = {renamed(c.name) for c in kept if c.notnull}
-        if isinstance(not_null, dict):
-            for name, enabled in not_null.items():
-                if enabled is False: required.discard(renamed(name))
-                else: required.add(renamed(name))
-        elif isinstance(not_null, set): required.update(map(renamed, not_null))
-        elif not_null: raise AssertionError(f"not_null must be a dict or a set or None, it was {not_null!r}")
+        required = {renamed(c.name): True for c in kept if c.notnull}
+        required.update({renamed(k): v for k,v in _nullability(not_null).items()})
         new_defaults = {renamed(c.name): c.default_value for c in kept if c.default_value is not None}
         if defaults: new_defaults.update({renamed(k): v for k, v in defaults.items()})
         if column_order: column_order = list(map(renamed, column_order))
 
-        tmp = f"{self.name}_new_{tmp_suffix or os.urandom(6).hex()}"
-        create = self.db.create_table_sql(tmp, new_types, pk=pk, not_null=required, defaults=new_defaults,
-                                          foreign_keys=foreign_keys, column_order=column_order, strict=self.strict)
         old_cols = [c.name for c in kept]
         new_cols = list(map(renamed, old_cols))
         if "rowid" not in new_cols:
             new_cols.insert(0, "rowid")
             old_cols.insert(0, "rowid")
+        sources = _cols_sql(old_cols)
+        if lookup_id:
+            col, expr = lookup_id
+            new_types[col] = int
+            new_cols.append(col)
+            sources += ", " + expr
+        tmp = f"{self.name}_new_{tmp_suffix or os.urandom(6).hex()}"
+        create = self.db.create_table_sql(tmp, new_types, pk=pk, not_null=required, defaults=new_defaults,
+                                          foreign_keys=foreign_keys, column_order=column_order, strict=self.strict)
         sqls = [
             create,
-            f"INSERT INTO [{tmp}] ({_cols_sql(new_cols)})\n   SELECT {_cols_sql(old_cols)} FROM [{self.name}];",
+            f"INSERT INTO [{tmp}] ({_cols_sql(new_cols)})\n   SELECT {sources} FROM [{self.name}];",
             f"ALTER TABLE [{self.name}] RENAME TO [{keep_table}];" if keep_table else f"DROP TABLE [{self.name}];",
             f"ALTER TABLE [{tmp}] RENAME TO [{self.name}];",
         ]
@@ -1511,7 +1519,7 @@ class Table(Queryable):
         rename: Optional[Dict[str, str]] = None,
     ) -> "Table":
         """
-        Extract specified columns into a separate table.
+        Extract specified columns into a lookup table during the table rebuild, without firing source UPDATE triggers.
 
         See :ref:`python_api_extract` for details.
 
@@ -1520,76 +1528,29 @@ class Table(Queryable):
         :param fk_column: Name of the foreign key column to populate in the original table
         :param rename: Dictionary of columns that should be renamed when populating the new table
         """
-        rename = rename or {}
-        if isinstance(columns, str):
-            columns = [columns]
-        if not set(columns).issubset(self.columns_dict.keys()):
-            raise InvalidColumns(
-                "Invalid columns {} for table with columns {}".format(
-                    columns, list(self.columns_dict.keys())
-                )
-            )
-        table = table or "_".join(columns)
-        lookup_table = self.db[table]
-        fk_column = fk_column or "{}_id".format(table)
-        magic_lookup_column = "{}_{}".format(fk_column, os.urandom(6).hex())
+        names, rename = listify(columns), rename or {}
+        source = self.columns
+        types = {c.name: column_affinity(c.type) for c in source}
+        if not set(names) <= types.keys():
+            raise InvalidColumns(f"Invalid columns {names} for table with columns {list(types)}")
+        table = table or "_".join(names)
+        fk_column = fk_column or f"{table}_id"
+        lookup = self.db[table]
+        dest = {k: rename.get(k) or k for k in names}
+        fields = {dest[k]: v for k,v in types.items() if k in dest}
+        if not lookup.exists(): lookup.create({"id": int, **fields}, pk="id")
+        elif not fields.items() <= lookup.columns_dict.items():
+            raise InvalidColumns(f"Lookup table {table} already exists but does not have columns {fields}")
+        lookup.create_index(dest.values(), unique=True, if_not_exists=True)
+        self.db.execute(f"INSERT OR IGNORE INTO [{table}] ({_cols_sql(dest.values())}) SELECT DISTINCT {_cols_sql(dest)} FROM [{self.name}]")
 
-        # Populate the lookup table with all of the extracted unique values
-        lookup_columns_definition = {
-            (rename.get(col) or col): typ
-            for col, typ in self.columns_dict.items()
-            if col in columns
-        }
-        if lookup_table.exists():
-            if not set(lookup_columns_definition.items()).issubset(
-                lookup_table.columns_dict.items()
-            ):
-                raise InvalidColumns(
-                    "Lookup table {} already exists but does not have columns {}".format(
-                        table, lookup_columns_definition
-                    )
-                )
-        else:
-            lookup_table.create({"id": int, **lookup_columns_definition}, pk="id")
-        lookup_columns = [(rename.get(col) or col) for col in columns]
-        lookup_table.create_index(lookup_columns, unique=True, if_not_exists=True)
-        self.db.execute(
-            "INSERT OR IGNORE INTO [{lookup_table}] ({lookup_columns}) SELECT DISTINCT {table_cols} FROM [{table}]".format(
-                lookup_table=table,
-                lookup_columns=", ".join("[{}]".format(c) for c in lookup_columns),
-                table_cols=", ".join("[{}]".format(c) for c in columns),
-                table=self.name,
-            )
-        )
-
-        # Now add the new fk_column
-        self.add_column(magic_lookup_column, int)
-
-        # And populate it
-        self.db.execute(
-            "UPDATE [{table}] SET [{magic_lookup_column}] = (SELECT id FROM [{lookup_table}] WHERE {where})".format(
-                table=self.name,
-                magic_lookup_column=magic_lookup_column,
-                lookup_table=table,
-                where=" AND ".join(
-                    "[{table}].[{column}] IS [{lookup_table}].[{lookup_column}]".format(
-                        table=self.name,
-                        lookup_table=table,
-                        column=column,
-                        lookup_column=rename.get(column) or column,
-                    )
-                    for column in columns
-                ),
-            )
-        )
-        # Put the lookup key in place of the first extracted column.
-        column_order = []
-        for c in self.columns:
-            if c.name in columns: break
-            column_order.append(c.name)
-        column_order.append(magic_lookup_column)
-        return self.transform(drop=columns, rename={magic_lookup_column: fk_column}, column_order=column_order,
-                              add_foreign_keys=[(magic_lookup_column, table, "id")])
+        match = " AND ".join(f"[{self.name}].[{k}] IS [{table}].[{v}]" for k,v in dest.items())
+        value = f"(SELECT id FROM [{table}] WHERE {match})"
+        kept = {k: v for k,v in types.items() if k not in dest}
+        prefix = itertools.takewhile(lambda k: k not in dest, types)
+        sqls = self._rebuild_sql(source, kept, pk=DEFAULT, not_null=None, defaults=None, column_order=[*prefix, fk_column],
+                                 add_foreign_keys=[(fk_column, table, "id")], lookup_id=(fk_column, value))
+        return self._rebuild(sqls)
 
     def create_index(
         self,
@@ -1649,40 +1610,23 @@ class Table(Queryable):
         :param fk_col: Column in the foreign key table that this should reference
         :param not_null_default: Set this column to ``not null`` and give it this default value
         """
-        fk_col_type = None
+        required = not_null_default is not None
+        inferred = reference = None
         if fk is not None:
-            # fk must be a valid table
-            if fk not in self.db.table_names():
-                raise AlterError("table '{}' does not exist".format(fk))
-            # if fk_col specified, must be a valid column
-            if fk_col is not None:
-                if fk_col not in self.db[fk].columns_dict:
-                    raise AlterError("table '{}' has no column {}".format(fk, fk_col))
-            else:
-                # automatically set fk_col to first primary_key of fk table
-                pks = _pk_columns(self.db[fk].columns)
-                if pks:
-                    fk_col = pks[0].name
-                    fk_col_type = pks[0].type
-                else:
-                    fk_col = "rowid"
-                    fk_col_type = "INTEGER"
-        if col_type is None:
-            col_type = str
-        not_null_sql = None
-        if not_null_default is not None:
-            not_null_sql = "NOT NULL DEFAULT {}".format(
-                self.db.quote_default_value(not_null_default)
-            )
-        sql = "ALTER TABLE [{table}] ADD COLUMN [{col_name}] {col_type}{not_null_default};".format(
-            table=self.name,
-            col_name=col_name,
-            col_type=fk_col_type or COLUMN_TYPE_MAPPING[col_type],
-            not_null_default=(" " + not_null_sql) if not_null_sql else "",
-        )
-        self.db.execute(sql)
-        if fk is not None:
-            self.add_foreign_key(col_name, fk, fk_col)
+            if fk not in self.db.table_names(): raise AlterError(f"table '{fk}' does not exist")
+            columns = self.db[fk].columns
+            if fk_col is None:
+                pks = _pk_columns(columns)
+                fk_col, inferred = (pks[0].name, pks[0].type) if pks else ("rowid", "INTEGER")
+            elif not any(c.name == fk_col for c in columns):
+                raise AlterError(f"table '{fk}' has no column {fk_col}")
+            if not required: reference = ForeignKey(self.name, col_name, fk, fk_col)
+
+        typ = inferred or COLUMN_TYPE_MAPPING[str if col_type is None else col_type]
+        definition = self.db._column_sql(col_name, typ, not_null=required, default=not_null_default, fk=reference)
+        self.db.execute(f"ALTER TABLE [{self.name}] ADD COLUMN {definition};")
+        # SQLite disallows adding REFERENCES with a non-NULL default while enforcing foreign keys.
+        if fk is not None and required: self.add_foreign_key(col_name, fk, fk_col)
         return self
 
     def drop(self, ignore: bool = False):
@@ -2175,7 +2119,7 @@ class Table(Queryable):
         pk=DEFAULT, # Primary key column or tuple of columns
         foreign_keys=DEFAULT, # Foreign key definitions for a new table
         column_order: Optional[Union[List[str], Default]] = DEFAULT, # Columns to put first
-        not_null: Optional[Union[Iterable[str], Default]] = DEFAULT, # Columns to mark NOT NULL
+        not_null: Optional[Union[Iterable[str], Default]] = DEFAULT, # Required columns or a mapping of names to booleans
         defaults: Optional[Union[Dict[str, Any], Default]] = DEFAULT, # Default values by column
         hash_id: Optional[Union[str, Default]] = DEFAULT, # Primary key column for the row's SHA1 hash
         hash_id_columns: Optional[Union[Iterable[str], Default]] = DEFAULT, # Hash only these columns
@@ -2270,8 +2214,8 @@ class Table(Queryable):
                 row = {**first, **rows[0]}
                 self.last_pk = row.get(pk, self.last_rowid) if isinstance(pk, str) else tuple(row[k] for k in pk)
         if analyze: self.analyze()
-        # Keep the final RETURNING row for each key. SQLite omits implicit rowids from RETURNING *.
-        if len(rows) > 1 and (keys := _pk_names(self.columns)):
+        # Only upserts and replacements can return the same row more than once.
+        if (upsert or replace) and len(rows) > 1 and (keys := _pk_names(self.columns)):
             latest = {}
             for row in reversed(rows): latest.setdefault(tuple(row[k] for k in keys), row)
             rows = list(reversed(latest.values()))
