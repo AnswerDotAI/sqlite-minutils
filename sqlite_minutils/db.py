@@ -198,11 +198,6 @@ CREATE TABLE IF NOT EXISTS [{}](
 );
 """.strip()
 
-
-def __conn_enter__(self): pass
-def __conn_exit__(self, exc_type, exc_value, traceback):
-    if not exc_type: self.commit()
-
 def _cols_sql(columns, prefix=""): return ", ".join(f"{prefix}[{col}]" for col in columns)
 
 def _pk_columns(columns): return sorted((c for c in columns if c.is_pk), key=lambda c:c.is_pk)
@@ -286,21 +281,11 @@ class Database:
         elif memory or filename_or_conn == ":memory:":
             self.conn = self._connect(":memory:")
         elif isinstance(filename_or_conn, (str, pathlib.Path)):
-            if recreate and os.path.exists(filename_or_conn):
-                try:
-                    os.remove(filename_or_conn)
-                except OSError:
-                    # Avoid mypy and __repr__ errors, see:
-                    # https://github.com/simonw/sqlite-utils/issues/503
-                    self.conn = self._connect(":memory:")
-                    raise
+            if recreate and os.path.exists(filename_or_conn): os.remove(filename_or_conn)
             self.conn = self._connect(str(filename_or_conn))
         else:
             assert not recreate, "recreate cannot be used with connections, only paths"
             self.conn = filename_or_conn
-        if not hasattr(self.conn, '__enter__'):
-            self.conn.__enter__ = __conn_enter__
-            self.conn.__exit__ = __conn_exit__
         self._tracer = tracer
         self._set_recursive_triggers(recursive_triggers)
         self._registered_functions: set = set()
@@ -368,7 +353,7 @@ class Database:
         return self.table(table_name)
 
     def __repr__(self) -> str:
-        return "<Database {}>".format(self.conn)
+        return "<Database {}>".format(getattr(self, "conn", None))
 
     def register_function(
         self,
@@ -1367,46 +1352,6 @@ class Table(Queryable):
         self.db.execute(sql)
         return self.db[new_name]
 
-    def transform(
-        self,
-        *,
-        types: Optional[dict] = None,
-        rename: Optional[dict] = None,
-        drop: Optional[Iterable] = None,
-        pk: Optional[Any] = DEFAULT,
-        not_null: Optional[Iterable[str]] = None,
-        defaults: Optional[Dict[str, Any]] = None,
-        drop_foreign_keys: Optional[Iterable[str]] = None,
-        add_foreign_keys: Optional[ForeignKeysType] = None,
-        foreign_keys: Optional[ForeignKeysType] = None,
-        column_order: Optional[List[str]] = None,
-        keep_table: Optional[str] = None,
-    ) -> "Table":
-        """
-        Apply an advanced alter table, including operations that are not supported by ``ALTER TABLE`` in SQLite itself.
-
-        See :ref:`python_api_transform` for full details.
-
-        :param types: Columns that should have their type changed, for example ``{"weight": float}``
-        :param rename: Columns to rename, for example ``{"headline": "title"}``
-        :param drop: Columns to drop
-        :param pk: New primary key for the table
-        :param not_null: Required columns or a mapping of names to booleans.
-        :param defaults: Default values for columns
-        :param drop_foreign_keys: Names of columns that should have their foreign key constraints removed
-        :param add_foreign_keys: List of foreign keys to add to the table
-        :param foreign_keys: List of foreign keys to set for the table, replacing any existing foreign keys
-        :param column_order: List of strings specifying a full or partial column order
-          to use when creating the table
-        :param keep_table: If specified, the existing table will be renamed to this and will not be
-          dropped
-        """
-        assert self.exists(), "Cannot transform a table that doesn't exist yet"
-        sqls = self.transform_sql(types=types, rename=rename, drop=drop, pk=pk, not_null=not_null, defaults=defaults,
-                                  drop_foreign_keys=drop_foreign_keys, add_foreign_keys=add_foreign_keys, foreign_keys=foreign_keys,
-                                  column_order=column_order, keep_table=keep_table)
-        return self._rebuild(sqls)
-
     def _rebuild(self, sqls):
         foreign_keys = self.db._pragma("foreign_keys")
         try:
@@ -1440,6 +1385,12 @@ class Table(Queryable):
         return self._rebuild_sql(columns, target, rename=rename, pk=pk, not_null=not_null, defaults=defaults,
                                  foreign_keys=foreign_keys, add_foreign_keys=add_foreign_keys, drop_foreign_keys=drop_foreign_keys,
                                  column_order=column_order, tmp_suffix=tmp_suffix, keep_table=keep_table)
+
+    @delegates(transform_sql, but='tmp_suffix')
+    def transform(self, **kwargs) -> "Table":
+        "Apply the schema changes described by `transform_sql`, including changes SQLite's ALTER TABLE doesn't support."
+        assert self.exists(), "Cannot transform a table that doesn't exist yet"
+        return self._rebuild(self.transform_sql(**kwargs))
 
     def _rebuild_sql(self, columns, target, *, pk, not_null, defaults, column_order, rename=None, tmp_suffix=None, keep_table=None,
                      foreign_keys=None, add_foreign_keys=None, drop_foreign_keys=None, lookup_id=None):
@@ -2291,17 +2242,19 @@ class Table(Queryable):
 
         See :ref:`python_api_m2m` for details.
 
-        :param other_table: The name of the table to insert the new records into.
+        :param other_table: The destination table or its name.
         :param record_or_iterable: A single dictionary record to insert, or a list of records.
-        :param pk: The primary key to use if creating ``other_table``.
+        :param pk: Primary key for a new table. Omit it to use the table's defaults or existing primary key.
         :param lookup: Same dictionary as for ``.lookup()``, to create a many-to-many lookup table.
         :param m2m_table: The string name to use for the many-to-many table, defaults to creating
           this automatically based on the names of the two tables.
         :param alter: Set to ``True`` to add any missing columns on ``other_table`` if that table
           already exists.
         """
-        if isinstance(other_table, str): other_table = self.db.table(other_table, pk=pk)
         assert (record_or_iterable is None) != (lookup is None), "Provide lookup= or record, not both"
+        if isinstance(other_table, str): other_table = self.db.table(other_table, pk=None)
+        if lookup is None and pk is DEFAULT and not any(other_table._defaults[k] for k in ('pk', 'hash_id', 'hash_id_columns')):
+            pk = self.guess_foreign_column(other_table.name)
         our_id = self.last_pk
         tables = sorted([self.name, other_table.name])
         if m2m_table is None:
@@ -2310,7 +2263,7 @@ class Table(Queryable):
                 raise NoObviousTable(f"No single obvious m2m table for {self.name}, {other_table.name} - use m2m_table= parameter")
             m2m_table = candidates[0] if candidates else "_".join(tables)
         columns = [f"{t}_id" for t in tables]
-        links = self.db.table(m2m_table, pk=columns, foreign_keys=columns)
+        links = self.db.table(m2m_table, pk=columns, foreign_keys=list(zip(columns, tables)))
 
         def link(key):
             links.insert({f"{other_table.name}_id": key, f"{self.name}_id": our_id}, replace=True)
