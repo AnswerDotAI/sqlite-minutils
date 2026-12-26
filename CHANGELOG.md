@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 4.0.10
+
+### Bug Fixes
+
+- Link many-to-many records using the destination table's declared key ([#55](https://github.com/AnswerDotAI/sqlite-minutils/pull/55)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 4.0.9
 
 ### Breaking Changes
