@@ -19,7 +19,7 @@ import itertools
 import json
 import os
 import sys
-import json
+from collections import defaultdict
 from typing import Dict, cast, BinaryIO, Iterable, Optional, Tuple, Type
 
 try:
@@ -95,28 +95,20 @@ def find_spatialite() -> Optional[str]:
 
 
 def suggest_column_types(records):
-    all_column_types = {}
+    all_column_types = defaultdict(set)
     for record in records:
         for key, value in record.items():
-            all_column_types.setdefault(key, set()).add(type(value))
+            all_column_types[key].add(type(value))
     return types_for_column_types(all_column_types)
 
 
 def types_for_column_types(all_column_types):
     column_types = {}
     for key, types in all_column_types.items():
-        # Ignore null values if at least one other type present:
-        if len(types) > 1:
-            types.discard(None.__class__)
-        if {None.__class__} == types:
-            t = str
-        elif len(types) == 1:
-            t = list(types)[0]
-            # But if it's a subclass of list / tuple / dict, use str
-            # instead as we will be storing it as JSON in the table
-            for superclass in (list, tuple, dict):
-                if issubclass(t, superclass):
-                    t = str
+        if len(types) > 1: types.discard(type(None))
+        if len(types) == 1:
+            t = next(iter(types))
+            if issubclass(t, (list, tuple, dict, type(None))): t = str
         elif {int, bool}.issuperset(types):
             t = int
         elif {int, float, bool}.issuperset(types):
@@ -260,7 +252,7 @@ class TypeTracker:
     """
 
     def __init__(self):
-        self.trackers = {}
+        self.trackers = defaultdict(ValueTracker)
 
     def wrap(self, iterator: Iterable[dict]) -> Iterable[dict]:
         """
@@ -270,8 +262,7 @@ class TypeTracker:
         """
         for row in iterator:
             for key, value in row.items():
-                tracker = self.trackers.setdefault(key, ValueTracker())
-                tracker.evaluate(value)
+                self.trackers[key].evaluate(value)
             yield row
 
     @property
@@ -312,23 +303,12 @@ class ValueTracker:
         return self.guessed_type + ": possibilities = " + repr(self.couldbe)
 
     @property
-    def guessed_type(self):
-        options = set(self.couldbe.keys())
-        # Return based on precedence
-        for key in self.get_tests():
-            if key in options:
-                return key
-        return "text"
+    def guessed_type(self): return next(iter(self.couldbe), "text")
 
     def evaluate(self, value):
-        if not value or not self.couldbe:
-            return
-        not_these = []
-        for name, test in self.couldbe.items():
-            if not test(value):
-                not_these.append(name)
-        for key in not_these:
-            del self.couldbe[key]
+        if not value or not self.couldbe: return
+        for name, test in tuple(self.couldbe.items()):
+            if not test(value): del self.couldbe[name]
 
 
 class NullProgressBar:
