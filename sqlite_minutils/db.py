@@ -251,6 +251,11 @@ class Database:
     def _connect(self, filename, uri=False):
         return sqlite3.connect(filename, uri=uri, check_same_thread=filename==":memory:", isolation_level=None)
 
+    def _variable_limit(self):
+        if not hasattr(self.conn, "getlimit"): return SQLITE_MAX_VARS  # pysqlite3 and sqlean
+        from sqlite3 import SQLITE_LIMIT_VARIABLE_NUMBER
+        return self.conn.getlimit(SQLITE_LIMIT_VARIABLE_NUMBER)
+
     def _set_recursive_triggers(self, enabled):
         if enabled: self.execute("PRAGMA recursive_triggers=on;")
 
@@ -2012,9 +2017,12 @@ class Table(Queryable):
         else: conflict = "OR REPLACE " if replace else "OR IGNORE " if ignore else ""
         if not all_columns: return [(f"INSERT {conflict}INTO [{self.name}] DEFAULT VALUES RETURNING *;", []) for _ in chunk]
         params = ", ".join(conversions.get(col, "?") for col in all_columns)
-        rows = ", ".join([f"({params})"] * len(chunk))
-        sql = f"INSERT {conflict}INTO [{self.name}] ({_cols_sql(all_columns)}) VALUES {rows}{suffix}"
-        return [(sql + " RETURNING *;", [value(record, col) for record in chunk for col in all_columns])]
+        prefix = f"INSERT {conflict}INTO [{self.name}] ({_cols_sql(all_columns)}) VALUES "
+        def insert(batch):
+            rows = ", ".join([f"({params})"] * len(batch))
+            return f"{prefix}{rows}{suffix} RETURNING *;", [value(r, c) for r in batch for c in all_columns]
+        size = max(1, self.db._variable_limit() // len(all_columns))
+        return [insert(list(batch)) for batch in chunks(chunk, size)]
 
     def insert_chunk(
         self, alter, extracts, chunk, all_columns, hash_id, hash_id_columns, upsert, pk,
@@ -2022,21 +2030,9 @@ class Table(Queryable):
     ) -> List[Dict]:
         """Write one batch and return the rows from its INSERT and UPDATE statements."""
         upsert_scope = tuple(upsert_scope)
-        hash_id_columns = _hash_columns(hash_id_columns)
-        def write(batch):
-            queries = self.build_insert_queries_and_params(extracts, batch, all_columns, hash_id, hash_id_columns,
-                                                          upsert, pk, conversions, replace, ignore, upsert_scope)
-            for sql, params in queries:
-                try: records.extend(self._write_returning(sql, params, schema_rows or chunk, alter))
-                except self.db._sql_error as e:
-                    # Later rows can have more columns than the first row used to size the batch.
-                    if str(e) != "too many SQL variables" or len(queries) != 1 or len(batch) == 1: raise
-                    mid = len(batch) // 2
-                    write(batch[:mid])
-                    write(batch[mid:])
-
-        records = []
-        write(chunk)
+        queries = self.build_insert_queries_and_params(extracts, chunk, all_columns, hash_id, hash_id_columns,
+                                                      upsert, pk, conversions, replace, ignore, upsert_scope)
+        records = [row for sql, params in queries for row in self._write_returning(sql, params, schema_rows or chunk, alter)]
         if upsert and len(records)<len(chunk) and (upsert_scope or set(all_columns).difference(listify(pk))):
             self.result = []
             raise NotFoundError(self.name)
@@ -2091,7 +2087,7 @@ class Table(Queryable):
     ) -> "Table":
         """Insert rows in batches, inferring a new table's columns from the first batch. See `insert` for the shared options.
 
-        Omit a field for its default, or pass `None` for NULL. Use a transaction for atomic batches: different fields mean separate statements.
+        Omit a field for its default, or pass `None` for NULL. Use a transaction for atomic batches: a field change or SQLite's variable limit can split a batch into separate statements.
         A scoped upsert raises `NotFoundError` if a row with the same key has different scope values.
         """
         options = self._defaults | self._write_options(locals())
