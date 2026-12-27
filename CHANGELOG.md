@@ -2,6 +2,13 @@
 
 <!-- do not remove -->
 
+## 4.0.11
+
+### Bug Fixes
+
+- Size INSERT statements using the connection's variable limit ([#56](https://github.com/AnswerDotAI/sqlite-minutils/pull/56)), thanks to [@jph00](https://github.com/jph00)
+
+
 ## 4.0.10
 
 ### Bug Fixes
